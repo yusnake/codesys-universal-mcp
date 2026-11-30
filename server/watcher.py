@@ -1,0 +1,1473 @@
+# -*- coding: utf-8 -*-
+"""
+通用 CODESYS V3.5 / OEM IDE 内置常驻 MCP Watcher 脚本
+兼容性：
+  - 同时兼容 IronPython 2.7 (CODESYS V3.5 SP11~SP17 / 雷赛 / 汇川 / 禾川等)
+    与 IronPython 3.4 / Python 3.x (CODESYS V3.5 SP18~SP22+)
+  - 非阻塞 WinForms.Timer 常驻（不锁定 IDE 界面，不阻碍工程师随时手动编辑、Alt+F8 下载），
+    在 --noUI 无界面环境下自动降级为事件循环。
+  - 所有系统对象（Application、Task Configuration、Library Manager、Device）均优先按
+    CODESYS 标准 TypeGuid 识别，完全不依赖中英文界面语言！
+
+严格安全边界：
+  仅执行离线工程代码读写、局部替换、任务配置、硬件树与 IO 映射读写、库查询、
+  XML 导入导出、全文检索、原生编译与保存；严禁包含任何在线登录、下载程序、
+  变量强置或启停 PLC 的接口。
+"""
+
+import codecs
+import difflib
+import json
+import os
+import re
+import sys
+import time
+import traceback
+
+PY2 = sys.version_info[0] < 3
+TEXT_TYPE = unicode if PY2 else str  # noqa: F821
+
+try:
+    from System.Diagnostics import Process
+    _CUR_PROC = Process.GetCurrentProcess()
+    MY_PID = int(_CUR_PROC.Id)
+    IDE_PROC_NAME = _CUR_PROC.ProcessName
+    try:
+        IDE_EXE_PATH = _CUR_PROC.MainModule.FileName
+    except Exception:
+        IDE_EXE_PATH = ""
+except Exception:
+    MY_PID = os.getpid()
+    IDE_PROC_NAME = "CODESYS"
+    IDE_EXE_PATH = ""
+
+# 通用 IPC 根目录（支持通过环境变量 CODESYS_MCP_IPC_DIR 隔离多实例或沙盒测试）
+IPC_ROOT = os.environ.get(
+    "CODESYS_MCP_IPC_DIR",
+    os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "CodesysMCP"),
+)
+CMD_DIR = os.path.join(IPC_ROOT, "commands")
+RES_DIR = os.path.join(IPC_ROOT, "results")
+HEARTBEAT_FILE = os.path.join(IPC_ROOT, "heartbeat.json")
+
+for _d in (IPC_ROOT, CMD_DIR, RES_DIR):
+    if not os.path.exists(_d):
+        os.makedirs(_d)
+
+# CODESYS V3.5 标准对象 TypeGuid（跨语言、跨所有 OEM 通用）
+GUID_POU = "6f9dac99-8de1-4efc-8465-68ac443b7d08"
+GUID_ACTION = "8ac092e5-3128-4e26-9e7e-11016c6684f2"
+GUID_METHOD = "f8a58466-d7f6-439f-bbb8-d4600e41d099"
+GUID_PROPERTY = "5a3b8626-d3e9-4f37-98b5-66420063d91e"
+GUID_GVL = "ffbfa93a-b94d-45fc-a329-229860183b1d"
+GUID_PERSISTENT = "261bd6e6-249c-4232-bb6f-84c2fbeef430"
+GUID_DUT = "2db5746d-d284-4425-9f7f-2663a34b0ebc"
+GUID_FOLDER = "738bea1e-99bb-4f04-90bb-a7a567e74e3a"
+GUID_TASK_CONFIG = "ae1de277-a207-4a28-9efb-456c06bd52f3"
+GUID_TASK = "98a2708a-9b18-4f31-82ed-a1465b24fa2d"
+GUID_APP = "639b491f-5557-464c-af91-1471bac9f549"
+GUID_DEVICE = "225bfe47-7336-4dbc-9419-4105a7c831fa"
+GUID_LIBMAN = "adb5cb65-8e1d-4a00-b70a-375ea27582f3"
+GUID_IMPLICIT_CHECK = "c3fc9989-e24b-4002-a2c7-827a0a2595f4"
+GUID_SOFTMOTION_AXIS = "085766fd-043e-4545-8e8d-d651d56d5d3b"
+
+KNOWN_TYPE_GUIDS = {
+    GUID_POU: "POU",
+    GUID_ACTION: "Action",
+    GUID_METHOD: "Method",
+    GUID_PROPERTY: "Property",
+    GUID_GVL: "GVL",
+    GUID_PERSISTENT: "PersistentVars",
+    GUID_DUT: "DUT",
+    GUID_FOLDER: "Folder",
+    GUID_TASK_CONFIG: "TaskConfig",
+    GUID_TASK: "Task",
+    GUID_APP: "Application",
+    GUID_DEVICE: "Device",
+    GUID_LIBMAN: "LibraryManager",
+    GUID_IMPLICIT_CHECK: "ImplicitCheck",
+    GUID_SOFTMOTION_AXIS: "SoftMotionAxis",
+}
+
+
+def u(val):
+    """Python 2.7 / Python 3.x 通用的安全 Unicode 文本转换。"""
+    if val is None:
+        return u""
+    if isinstance(val, TEXT_TYPE):
+        return val
+    if PY2:
+        try:
+            return unicode(val)  # noqa: F821
+        except Exception:
+            try:
+                return str(val).decode("utf-8", "replace")
+            except Exception:
+                return repr(val).decode("ascii", "replace")
+    else:
+        if isinstance(val, bytes):
+            return val.decode("utf-8", "replace")
+        try:
+            return str(val)
+        except Exception:
+            return repr(val)
+
+
+def ide_log(msg):
+    """在 IDE 底部消息窗口实时播报 MCP 改动状态。"""
+    try:
+        system.write_message(Severity.Information, u"[CODESYS MCP] " + u(msg))
+    except Exception:
+        pass
+
+
+def atomic_write_json(path, obj):
+    tmp = path + ".tmp"
+    text = json.dumps(obj, ensure_ascii=False)
+    if PY2 and not isinstance(text, TEXT_TYPE):
+        text = text.decode("utf-8", "replace")
+    with codecs.open(tmp, "w", "utf-8") as f:
+        f.write(text)
+    for _ in range(3):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            os.rename(tmp, path)
+            return
+        except Exception:
+            time.sleep(0.015)
+    # 兜底直接覆写
+    with codecs.open(path, "w", "utf-8") as f:
+        f.write(text)
+    try:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    except Exception:
+        pass
+
+
+def get_primary_project():
+    try:
+        return projects.primary
+    except Exception:
+        return None
+
+
+def get_obj_guid(obj):
+    try:
+        return u(obj.type).lower().strip("{}")
+    except Exception:
+        return u""
+
+
+def get_obj_type_name(obj):
+    g = get_obj_guid(obj)
+    return KNOWN_TYPE_GUIDS.get(g, g or u"Unknown")
+
+
+def safe_children(node):
+    try:
+        return list(node.get_children(False))
+    except Exception:
+        return []
+
+
+def iter_subtree(node):
+    """深度优先遍历对象树（跳过 Task Configuration 下重复的调用引用节点由调用方按需过滤）。"""
+    for ch in safe_children(node):
+        yield ch
+        for sub in iter_subtree(ch):
+            yield sub
+
+
+def get_active_app(proj):
+    if proj is None:
+        return None
+    try:
+        app = proj.active_application
+        if app is not None:
+            return app
+    except Exception:
+        pass
+    # 跨语言兜底：按 Application TypeGuid 搜索
+    for obj in iter_subtree(proj):
+        if get_obj_guid(obj) == GUID_APP:
+            return obj
+    return None
+
+
+def get_obj_path(obj, stop_at=None):
+    parts = []
+    cur = obj
+    guard = 0
+    while cur is not None and guard < 40:
+        guard += 1
+        if stop_at is not None and cur == stop_at:
+            break
+        try:
+            nm = u(cur.get_name())
+            if nm:
+                parts.append(nm)
+        except Exception:
+            break
+        try:
+            cur = cur.parent
+        except Exception:
+            break
+    parts.reverse()
+    return u"/".join(parts)
+
+
+def make_unified_diff(old_text, new_text, label):
+    old_lines = u(old_text).replace(u"\r\n", u"\n").splitlines(True)
+    new_lines = u(new_text).replace(u"\r\n", u"\n").splitlines(True)
+    diff_lines = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=u"a/" + u(label),
+            tofile=u"b/" + u(label),
+            n=3,
+        )
+    )
+    added = sum(1 for ln in diff_lines if ln.startswith(u"+") and not ln.startswith(u"+++"))
+    removed = sum(1 for ln in diff_lines if ln.startswith(u"-") and not ln.startswith(u"---"))
+    return u"".join(diff_lines), added, removed
+
+
+def resolve_object(proj, target, prefer_device=False):
+    """按斜杠路径或精确名称定位对象，自动规避 Task Configuration 下的同名引用节点。"""
+    if proj is None:
+        raise ValueError(u"当前没有打开任何工程，请先打开 .project 文件。")
+    target = u(target).strip().strip(u"/")
+    app = get_active_app(proj)
+    if not target:
+        return app if (app is not None and not prefer_device) else proj
+
+    search_root = proj if prefer_device else (app if app is not None else proj)
+
+    # 1. 斜杠路径匹配
+    if u"/" in target:
+        segs = [s for s in target.split(u"/") if s]
+        leaf = segs[-1]
+        cands = list(search_root.find(leaf, True))
+        if not cands and search_root != proj:
+            cands = list(proj.find(leaf, True))
+        matches = []
+        for c in cands:
+            rel_p = get_obj_path(c, stop_at=app) if app is not None else u""
+            full_p = get_obj_path(c)
+            if (
+                rel_p == target
+                or full_p == target
+                or rel_p.endswith(u"/" + target)
+                or full_p.endswith(u"/" + target)
+            ):
+                matches.append(c)
+        if prefer_device and len(matches) > 1:
+            dev_only = [m for m in matches if getattr(m, "is_device", False)]
+            if len(dev_only) == 1:
+                return dev_only[0]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            paths = [get_obj_path(m, stop_at=None if prefer_device else app) for m in matches]
+            raise ValueError(u"匹配到多个对象，请提供更完整路径：" + u", ".join(paths))
+        raise ValueError(u"未找到路径对应的对象：" + target)
+
+    # 2. 按名称匹配
+    cands = list(search_root.find(target, True))
+    if not cands and search_root != proj:
+        cands = list(proj.find(target, True))
+    if not cands:
+        raise ValueError(u"未找到对象：" + target)
+    if prefer_device:
+        dev_only = [c for c in cands if getattr(c, "is_device", False) or get_obj_guid(c) in (GUID_DEVICE, GUID_SOFTMOTION_AXIS)]
+        if len(dev_only) == 1:
+            return dev_only[0]
+        if dev_only:
+            cands = dev_only
+    if len(cands) == 1:
+        return cands[0]
+
+    # 过滤掉 Task Configuration 下的调用引用
+    non_task = []
+    for c in cands:
+        p_full = get_obj_path(c)
+        p_rel = get_obj_path(c, stop_at=app) if app is not None else p_full
+        if (u"Task Configuration/" not in p_full) and (not p_rel.startswith(u"Task Configuration/")) and (get_obj_guid(c) != GUID_TASK):
+            non_task.append(c)
+    if len(non_task) == 1:
+        return non_task[0]
+
+    textual = [c for c in non_task if getattr(c, "has_textual_declaration", False) or getattr(c, "has_textual_implementation", False)]
+    if len(textual) == 1:
+        return textual[0]
+
+    paths = [get_obj_path(c, stop_at=app) for c in cands]
+    raise ValueError(u"名称 '" + target + u"' 存在多个同名对象，请使用完整路径区分：" + u", ".join(paths))
+
+
+def build_tree_nodes(node, root_stop):
+    items = []
+    for ch in safe_children(node):
+        info = {
+            "name": u(ch.get_name()),
+            "path": get_obj_path(ch, stop_at=root_stop),
+            "type": get_obj_type_name(ch),
+            "has_decl": bool(getattr(ch, "has_textual_declaration", False)),
+            "has_impl": bool(getattr(ch, "has_textual_implementation", False)),
+        }
+        sub = build_tree_nodes(ch, root_stop)
+        if sub:
+            info["children"] = sub
+        items.append(info)
+    return items
+
+
+# =========================================================================================
+# 全部离线工程命令处理器
+# =========================================================================================
+def handle_ping(params):
+    proj = get_primary_project()
+    app = get_active_app(proj)
+    return {
+        "ok": True,
+        "pid": MY_PID,
+        "ide_name": u(IDE_PROC_NAME),
+        "ide_exe": u(IDE_EXE_PATH),
+        "python_version": u(sys.version),
+        "ui_present": bool(getattr(system, "ui_present", False)),
+        "project_path": u(proj.path) if proj is not None else u"",
+        "project_dirty": bool(getattr(proj, "dirty", False)) if proj is not None else False,
+        "active_application": u(app.get_name()) if app is not None else u"",
+    }
+
+
+def handle_open_project(params):
+    path = u(params.get("path", "")).strip()
+    if not path or not os.path.exists(path):
+        return {"ok": False, "error": u"工程文件不存在：" + path}
+    proj = get_primary_project()
+    if proj is not None:
+        if os.path.normcase(u(proj.path)) == os.path.normcase(path):
+            app = get_active_app(proj)
+            return {
+                "ok": True,
+                "message": u"该工程已处于打开状态",
+                "project_path": u(proj.path),
+                "active_application": u(app.get_name()) if app is not None else u"",
+            }
+        proj.close()
+
+    old_ph = getattr(system, "prompt_handling", None)
+    old_sph = getattr(system, "script_prompt_handling", None)
+    try:
+        # 兼容 SP17+ 新版 ScriptPromptHandling
+        try:
+            sph_sup = getattr(ScriptPromptHandling, "SuppressPrompts")
+            system.script_prompt_handling = sph_sup
+        except Exception:
+            pass
+        # 兼容 SP11~SP16 旧版 PromptHandling
+        try:
+            ph_none = getattr(PromptHandling, "None")
+            system.prompt_handling = ph_none
+        except Exception:
+            pass
+        try:
+            flags = VersionUpdateFlags.NoUpdates | VersionUpdateFlags.SilentMode
+            proj = projects.open(path, update_flags=flags)
+        except Exception:
+            proj = projects.open(path)
+    finally:
+        if old_sph is not None:
+            try:
+                system.script_prompt_handling = old_sph
+            except Exception:
+                pass
+        if old_ph is not None:
+            try:
+                system.prompt_handling = old_ph
+            except Exception:
+                pass
+    app = get_active_app(proj)
+    ide_log(u"[打开工程] " + u(proj.path))
+    return {
+        "ok": True,
+        "message": u"工程打开成功",
+        "project_path": u(proj.path),
+        "active_application": u(app.get_name()) if app is not None else u"",
+    }
+
+
+def handle_save_project(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    save_as = u(params.get("save_as_path", "")).strip()
+    if save_as:
+        proj.save_as(save_as)
+        ide_log(u"[另存工程] " + save_as)
+        return {"ok": True, "message": u"工程已另存为", "project_path": u(proj.path)}
+    proj.save()
+    ide_log(u"[保存工程] " + u(proj.path))
+    return {"ok": True, "message": u"工程保存成功", "project_path": u(proj.path)}
+
+
+def handle_close_project(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": True, "message": u"当前无已打开工程"}
+    p = u(proj.path)
+    proj.close()
+    ide_log(u"[关闭工程] " + p)
+    return {"ok": True, "message": u"工程已关闭", "closed_path": p}
+
+
+def handle_get_tree(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    app = get_active_app(proj)
+    root_path = u(params.get("root_path", "")).strip()
+    if root_path == u"/" or root_path.lower() == u"project":
+        root_node = proj
+        stop_node = None
+    elif root_path:
+        root_node = resolve_object(proj, root_path)
+        stop_node = app if (app is not None and not get_obj_path(root_node).startswith(u"Device")) else None
+    else:
+        root_node = app if app is not None else proj
+        stop_node = root_node
+    return {
+        "ok": True,
+        "project_path": u(proj.path),
+        "root": u(root_node.get_name()) if hasattr(root_node, "get_name") else u"Project",
+        "tree": build_tree_nodes(root_node, stop_node),
+    }
+
+
+def handle_read_object(params):
+    proj = get_primary_project()
+    obj = resolve_object(proj, params.get("target", ""))
+    app = get_active_app(proj)
+    has_decl = bool(getattr(obj, "has_textual_declaration", False))
+    has_impl = bool(getattr(obj, "has_textual_implementation", False))
+    return {
+        "ok": True,
+        "name": u(obj.get_name()),
+        "path": get_obj_path(obj, stop_at=app),
+        "type": get_obj_type_name(obj),
+        "has_declaration": has_decl,
+        "has_implementation": has_impl,
+        "declaration": u(obj.textual_declaration.text) if has_decl else u"",
+        "implementation": u(obj.textual_implementation.text) if has_impl else u"",
+    }
+
+
+def handle_write_object(params):
+    proj = get_primary_project()
+    obj = resolve_object(proj, params.get("target", ""))
+    app = get_active_app(proj)
+    obj_path = get_obj_path(obj, stop_at=app)
+    updated = []
+    diffs = []
+    total_add = 0
+    total_del = 0
+
+    if "declaration" in params and params["declaration"] is not None:
+        if not getattr(obj, "has_textual_declaration", False):
+            return {"ok": False, "error": u"目标对象不支持文本声明区：" + obj_path}
+        old_d = u(obj.textual_declaration.text)
+        new_d = u(params["declaration"])
+        d_txt, a, r = make_unified_diff(old_d, new_d, obj_path + u" [declaration]")
+        obj.textual_declaration.replace(new_d)
+        updated.append("declaration")
+        if d_txt:
+            diffs.append(d_txt)
+        total_add += a
+        total_del += r
+
+    if "implementation" in params and params["implementation"] is not None:
+        if not getattr(obj, "has_textual_implementation", False):
+            return {"ok": False, "error": u"目标对象不支持文本实现区（可能为图形语言或 GVL/DUT）：" + obj_path}
+        old_i = u(obj.textual_implementation.text)
+        new_i = u(params["implementation"])
+        d_txt, a, r = make_unified_diff(old_i, new_i, obj_path + u" [implementation]")
+        obj.textual_implementation.replace(new_i)
+        updated.append("implementation")
+        if d_txt:
+            diffs.append(d_txt)
+        total_add += a
+        total_del += r
+
+    ide_log(u"[修改] %s (+%d/-%d 行)" % (obj_path, total_add, total_del))
+    return {
+        "ok": True,
+        "name": u(obj.get_name()),
+        "path": obj_path,
+        "updated": updated,
+        "lines_added": total_add,
+        "lines_removed": total_del,
+        "diff": u"\n".join(diffs),
+    }
+
+
+def handle_replace_text(params):
+    """局部精确字符串替换（支持 declaration / implementation / both），直接返回 Unified Diff。"""
+    proj = get_primary_project()
+    obj = resolve_object(proj, params.get("target", ""))
+    app = get_active_app(proj)
+    obj_path = get_obj_path(obj, stop_at=app)
+
+    old_str = u(params.get("old_text", ""))
+    new_str = u(params.get("new_text", ""))
+    section = u(params.get("section", "both")).lower()
+    replace_all = bool(params.get("replace_all", False))
+    if not old_str:
+        return {"ok": False, "error": u"old_text 不能为空"}
+
+    def _do_replace(src_text):
+        src_norm = src_text.replace(u"\r\n", u"\n")
+        old_norm = old_str.replace(u"\r\n", u"\n")
+        new_norm = new_str.replace(u"\r\n", u"\n")
+        cnt = src_norm.count(old_norm)
+        if cnt == 0:
+            return src_text, 0
+        if replace_all:
+            return src_norm.replace(old_norm, new_norm), cnt
+        return src_norm.replace(old_norm, new_norm, 1), 1
+
+    replaced_count = 0
+    diffs = []
+    total_add = 0
+    total_del = 0
+    updated = []
+
+    if section in (u"declaration", u"both") and getattr(obj, "has_textual_declaration", False):
+        cur = u(obj.textual_declaration.text)
+        nxt, c = _do_replace(cur)
+        if c > 0:
+            d_txt, a, r = make_unified_diff(cur, nxt, obj_path + u" [declaration]")
+            obj.textual_declaration.replace(nxt)
+            replaced_count += c
+            updated.append("declaration")
+            if d_txt:
+                diffs.append(d_txt)
+            total_add += a
+            total_del += r
+
+    if section in (u"implementation", u"both") and getattr(obj, "has_textual_implementation", False):
+        cur = u(obj.textual_implementation.text)
+        nxt, c = _do_replace(cur)
+        if c > 0:
+            d_txt, a, r = make_unified_diff(cur, nxt, obj_path + u" [implementation]")
+            obj.textual_implementation.replace(nxt)
+            replaced_count += c
+            updated.append("implementation")
+            if d_txt:
+                diffs.append(d_txt)
+            total_add += a
+            total_del += r
+
+    if replaced_count == 0:
+        return {"ok": False, "error": u"在目标对象 '" + obj_path + u"' 中未找到匹配的 old_text"}
+
+    ide_log(u"[局部替换] %s (%d处, +%d/-%d 行)" % (obj_path, replaced_count, total_add, total_del))
+    return {
+        "ok": True,
+        "path": obj_path,
+        "replaced_count": replaced_count,
+        "updated": updated,
+        "lines_added": total_add,
+        "lines_removed": total_del,
+        "diff": u"\n".join(diffs),
+    }
+
+
+def handle_create_object(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    parent_str = u(params.get("parent", "")).strip()
+    parent_obj = resolve_object(proj, parent_str) if parent_str else (get_active_app(proj) or proj)
+    name = u(params.get("name", "")).strip()
+    kind = u(params.get("kind", "")).strip()
+    if not name:
+        return {"ok": False, "error": u"对象名称不能为空"}
+
+    if kind == u"Folder":
+        obj = parent_obj.create_folder(name)
+    elif kind == u"GVL":
+        obj = parent_obj.create_gvl(name)
+    elif kind == u"DUT":
+        dt_str = u(params.get("dut_type", "Structure"))
+        dt_map = {
+            u"Structure": DutType.Structure,
+            u"Enumeration": DutType.Enumeration,
+            u"Alias": DutType.Alias,
+            u"Union": DutType.Union,
+        }
+        obj = parent_obj.create_dut(name, dt_map.get(dt_str, DutType.Structure))
+    elif kind == u"POU":
+        pt_str = u(params.get("pou_type", "Program"))
+        pt_map = {
+            u"Program": PouType.Program,
+            u"FunctionBlock": PouType.FunctionBlock,
+            u"Function": PouType.Function,
+        }
+        ptype = pt_map.get(pt_str, PouType.Program)
+        if ptype == PouType.Function:
+            ret_t = u(params.get("return_type", "BOOL")) or u"BOOL"
+            obj = parent_obj.create_pou(name, ptype, return_type=ret_t)
+        else:
+            obj = parent_obj.create_pou(name, ptype)
+    elif kind == u"Action":
+        obj = parent_obj.create_action(name)
+    elif kind == u"Method":
+        ret_t = u(params.get("return_type", ""))
+        if ret_t:
+            obj = parent_obj.create_method(name, return_type=ret_t)
+        else:
+            obj = parent_obj.create_method(name)
+    elif kind == u"Property":
+        ret_t = u(params.get("return_type", "BOOL")) or u"BOOL"
+        obj = parent_obj.create_property(name, return_type=ret_t)
+    else:
+        return {"ok": False, "error": u"不支持的 kind 类型：" + kind}
+
+    if obj is None:
+        found_new = list(parent_obj.find(name, False))
+        if found_new:
+            obj = found_new[0]
+        else:
+            return {"ok": False, "error": u"创建对象后未能定位到新对象：" + name}
+
+    if params.get("declaration") is not None and getattr(obj, "has_textual_declaration", False):
+        obj.textual_declaration.replace(u(params["declaration"]))
+    if params.get("implementation") is not None and getattr(obj, "has_textual_implementation", False):
+        obj.textual_implementation.replace(u(params["implementation"]))
+
+    app = get_active_app(proj)
+    obj_path = get_obj_path(obj, stop_at=app)
+    ide_log(u"[新建] " + obj_path + u" (" + get_obj_type_name(obj) + u")")
+    return {
+        "ok": True,
+        "name": u(obj.get_name()),
+        "path": obj_path,
+        "type": get_obj_type_name(obj),
+    }
+
+
+def handle_delete_object(params):
+    proj = get_primary_project()
+    obj = resolve_object(proj, params.get("target", ""))
+    app = get_active_app(proj)
+    p = get_obj_path(obj, stop_at=app)
+    obj.remove()
+    ide_log(u"[删除] " + p)
+    return {"ok": True, "deleted_path": p}
+
+
+def handle_rename_object(params):
+    proj = get_primary_project()
+    obj = resolve_object(proj, params.get("target", ""))
+    app = get_active_app(proj)
+    old_path = get_obj_path(obj, stop_at=app)
+    new_name = u(params.get("new_name", "")).strip()
+    new_parent_str = u(params.get("new_parent", "")).strip()
+    if not new_name and not new_parent_str:
+        return {"ok": False, "error": u"必须提供 new_name 或 new_parent 至少一项"}
+
+    if new_name and new_name != u(obj.get_name()):
+        obj.rename(new_name)
+    if new_parent_str:
+        dst = resolve_object(proj, new_parent_str) if new_parent_str != u"/" else (app or proj)
+        obj.move(dst)
+
+    new_path = get_obj_path(obj, stop_at=app)
+    ide_log(u"[重命名/移动] " + old_path + u" -> " + new_path)
+    return {"ok": True, "old_path": old_path, "new_path": new_path, "name": u(obj.get_name())}
+
+
+def handle_import_xml(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    xml_path = u(params.get("xml_path", "")).strip()
+    if not xml_path or not os.path.exists(xml_path):
+        return {"ok": False, "error": u"XML 文件不存在：" + xml_path}
+    target_parent = u(params.get("target_parent", "")).strip()
+    parent_obj = resolve_object(proj, target_parent) if target_parent else (get_active_app(proj) or proj)
+    last_err = None
+    imported = False
+    for fn in (
+        lambda: parent_obj.import_xml(xml_path, import_folder_structure=True),
+        lambda: parent_obj.import_xml(xml_path),
+        lambda: proj.import_xml(xml_path, import_folder_structure=True),
+        lambda: proj.import_xml(xml_path),
+    ):
+        try:
+            fn()
+            imported = True
+            break
+        except Exception as ex:
+            last_err = ex
+    if not imported:
+        return {"ok": False, "error": u"PLCopenXML 导入失败：" + u(last_err)}
+    ide_log(u"[导入XML] " + xml_path)
+    return {"ok": True, "message": u"PLCopenXML 导入完成", "xml_path": xml_path}
+
+
+def handle_export_xml(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    xml_path = u(params.get("xml_path", "")).strip()
+    if not xml_path:
+        return {"ok": False, "error": u"请提供导出目标 xml_path"}
+    parent_dir = os.path.dirname(xml_path)
+    if parent_dir and not os.path.exists(parent_dir):
+        os.makedirs(parent_dir)
+    target = u(params.get("target", "")).strip()
+    obj = resolve_object(proj, target) if target else (get_active_app(proj) or proj)
+    recursive = bool(params.get("recursive", True))
+    last_err = None
+    exported = False
+    for fn in (
+        lambda: proj.export_xml([obj], xml_path, recursive=recursive, export_folder_structure=True),
+        lambda: proj.export_xml([obj], xml_path, recursive=recursive),
+        lambda: obj.export_xml(xml_path, recursive=recursive),
+        lambda: obj.export_xml(xml_path),
+    ):
+        try:
+            fn()
+            exported = True
+            break
+        except Exception as ex:
+            last_err = ex
+    if not exported:
+        return {"ok": False, "error": u"PLCopenXML 导出失败：" + u(last_err)}
+    ide_log(u"[导出XML] " + xml_path)
+    return {"ok": True, "message": u"PLCopenXML 导出完成", "xml_path": xml_path}
+
+
+# =========================================================================================
+# 社区高阶工具：Task 调度、硬件树与 IO 映射、库管理器、全工程搜索
+# =========================================================================================
+def _find_task_config(proj):
+    app = get_active_app(proj)
+    search_root = app if app is not None else proj
+    for obj in iter_subtree(search_root):
+        if get_obj_guid(obj) == GUID_TASK_CONFIG:
+            return obj
+    return None
+
+
+def handle_list_tasks(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    tc = _find_task_config(proj)
+    if tc is None:
+        return {"ok": False, "error": u"未找到 Task Configuration 节点"}
+    tasks = []
+    for t in safe_children(tc):
+        if get_obj_guid(t) != GUID_TASK:
+            continue
+        pous = []
+        if hasattr(t, "pous"):
+            try:
+                pous = [u(x) for x in t.pous]
+            except Exception:
+                pous = [u(ch.get_name()) for ch in safe_children(t)]
+        tasks.append({
+            "name": u(t.get_name()),
+            "kind": u(getattr(t, "kind_of_task", "")),
+            "priority": u(getattr(t, "priority", "")),
+            "interval": u(getattr(t, "interval", "")),
+            "pous": pous,
+        })
+    return {"ok": True, "task_config": u(tc.get_name()), "tasks": tasks}
+
+
+def handle_manage_task_calls(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    task_name = u(params.get("task_name", "")).strip()
+    op = u(params.get("operation", "")).strip().lower()
+    pou_name = u(params.get("pou_name", "")).strip()
+    new_pou_name = u(params.get("new_pou_name", "")).strip()
+    index = params.get("index", None)
+
+    tc = _find_task_config(proj)
+    if tc is None:
+        return {"ok": False, "error": u"未找到 Task Configuration 节点"}
+    target_task = None
+    for t in safe_children(tc):
+        if u(t.get_name()) == task_name:
+            target_task = t
+            break
+    if target_task is None:
+        return {"ok": False, "error": u"未找到任务：" + task_name}
+    if not hasattr(target_task, "pous"):
+        return {"ok": False, "error": u"当前 CODESYS 版本任务对象不支持 pous 集合操作"}
+
+    def _remove_pou_compat(task_obj, target_name):
+        items = list(task_obj.pous)
+        match_idx = None
+        match_item = None
+        for idx, it in enumerate(items):
+            if u(it).lower() == target_name.lower():
+                match_idx = idx
+                match_item = it
+                break
+        if match_idx is None:
+            return False, u"任务 '" + task_name + u"' 中不存在 POU：" + target_name
+
+        # 依次尝试各种 CODESYS 版本的移除接口
+        attempts = [
+            lambda: task_obj.pous.remove(match_item),
+            lambda: task_obj.pous.remove(target_name),
+            lambda: task_obj.pous.remove(match_idx),
+            lambda: task_obj.pous.remove_at(match_idx),
+        ]
+        for fn in attempts:
+            try:
+                fn()
+            except Exception:
+                pass
+            cur = [u(x).lower() for x in task_obj.pous]
+            if target_name.lower() not in cur:
+                return True, u""
+        # 兜底：del pous[idx]
+        try:
+            del task_obj.pous[match_idx]
+            if target_name.lower() not in [u(x).lower() for x in task_obj.pous]:
+                return True, u""
+        except Exception:
+            pass
+        # 再兜底：从任务子节点中移除同名引用对象
+        for ch in safe_children(task_obj):
+            if u(ch.get_name()).lower() == target_name.lower():
+                try:
+                    ch.remove()
+                except Exception:
+                    pass
+                if target_name.lower() not in [u(x).lower() for x in task_obj.pous]:
+                    return True, u""
+        return False, u"尝试移除任务调用 '" + target_name + u"' 后仍存在于列表中"
+
+    if op == u"add":
+        if not pou_name:
+            return {"ok": False, "error": u"add 操作需要 pou_name"}
+        if index is not None:
+            target_task.pous.insert(int(index), pou_name)
+        else:
+            target_task.pous.add(pou_name)
+    elif op == u"remove":
+        if not pou_name:
+            return {"ok": False, "error": u"remove 操作需要 pou_name"}
+        ok_rem, err_rem = _remove_pou_compat(target_task, pou_name)
+        if not ok_rem:
+            return {"ok": False, "error": err_rem, "pous": [u(x) for x in target_task.pous]}
+    elif op == u"replace":
+        if not pou_name or not new_pou_name:
+            return {"ok": False, "error": u"replace 操作需要 pou_name 和 new_pou_name"}
+        try:
+            target_task.pous.replace(pou_name, new_pou_name)
+        except Exception:
+            pass
+        if new_pou_name.lower() not in [u(x).lower() for x in target_task.pous]:
+            items = [u(x) for x in target_task.pous]
+            pos = next((i for i, v in enumerate(items) if v.lower() == pou_name.lower()), None)
+            if pos is not None:
+                ok_rem, err_rem = _remove_pou_compat(target_task, pou_name)
+                if not ok_rem:
+                    return {"ok": False, "error": err_rem}
+                target_task.pous.insert(pos, new_pou_name)
+            else:
+                return {"ok": False, "error": u"任务中未找到待替换 POU：" + pou_name}
+    else:
+        return {"ok": False, "error": u"不支持的 operation：" + op + u"（仅支持 add / remove / replace）"}
+
+    updated_pous = [u(x) for x in target_task.pous]
+    ide_log(u"[任务调度] %s (%s %s)" % (task_name, op, pou_name))
+    return {"ok": True, "task_name": task_name, "pous": updated_pous}
+
+
+def _collect_device_io(dev):
+    mappings = []
+    # 1. connectors -> host_parameters -> io_mapping（主流 CODESYS / 雷赛 / 汇川标准路径）
+    if hasattr(dev, "connectors"):
+        try:
+            for conn in list(dev.connectors):
+                if not hasattr(conn, "host_parameters"):
+                    continue
+                for hp in list(conn.host_parameters):
+                    im = getattr(hp, "io_mapping", None)
+                    if im is None:
+                        continue
+                    var_name = u(getattr(im, "variable", ""))
+                    ch_name = u(getattr(hp, "name", ""))
+                    iec_addr = u(getattr(im, "iec_address", "")) or u(getattr(im, "automatic_iec_address", ""))
+                    mappings.append({
+                        "channel": ch_name,
+                        "variable": var_name,
+                        "iec_address": iec_addr,
+                        "param_id": u(getattr(hp, "id", "")),
+                        "source": "connector",
+                    })
+        except Exception:
+            pass
+    # 2. device_parameters -> io_mapping（部分 CODESYS 设备驱动路径）
+    if hasattr(dev, "device_parameters"):
+        try:
+            for dp in list(dev.device_parameters):
+                im = getattr(dp, "io_mapping", None)
+                if im is None:
+                    continue
+                mappings.append({
+                    "channel": u(getattr(dp, "name", "")),
+                    "variable": u(getattr(im, "variable", "")),
+                    "iec_address": u(getattr(im, "iec_address", "")),
+                    "param_id": u(getattr(dp, "id", "")),
+                    "source": "device_parameter",
+                })
+        except Exception:
+            pass
+    return mappings
+
+
+def _build_device_tree(node, include_empty_io=False):
+    out = []
+    for ch in safe_children(node):
+        g = get_obj_guid(ch)
+        is_dev = bool(getattr(ch, "is_device", False)) or g in (GUID_DEVICE, GUID_SOFTMOTION_AXIS)
+        # 跳过 Plc Logic / Application 内部代码树，专注硬件设备与轴树
+        if g == GUID_APP or u(ch.get_name()) in (u"Plc Logic", u"PLC 逻辑"):
+            continue
+        if is_dev or safe_children(ch):
+            dev_info = {
+                "name": u(ch.get_name()),
+                "path": get_obj_path(ch),
+                "type": get_obj_type_name(ch),
+                "is_device": is_dev,
+            }
+            if is_dev and hasattr(ch, "get_device_identification"):
+                try:
+                    did = ch.get_device_identification()
+                    dev_info["device_id"] = {
+                        "type": u(getattr(did, "type", "")),
+                        "id": u(getattr(did, "id", "")),
+                        "version": u(getattr(did, "version", "")),
+                    }
+                except Exception:
+                    pass
+            if is_dev:
+                ios = _collect_device_io(ch)
+                if not include_empty_io:
+                    ios = [m for m in ios if m.get("variable") or m.get("channel")]
+                if ios:
+                    dev_info["io_mappings"] = ios
+            sub = _build_device_tree(ch, include_empty_io=include_empty_io)
+            if sub:
+                dev_info["children"] = sub
+            if is_dev or sub:
+                out.append(dev_info)
+    return out
+
+
+def handle_get_devices_io(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    target_dev = u(params.get("device_name", "")).strip()
+    include_empty = bool(params.get("include_empty", True))
+    if target_dev:
+        d = resolve_object(proj, target_dev, prefer_device=True)
+        return {
+            "ok": True,
+            "device": u(d.get_name()),
+            "path": get_obj_path(d),
+            "type": get_obj_type_name(d),
+            "io_mappings": _collect_device_io(d),
+        }
+    return {
+        "ok": True,
+        "project_path": u(proj.path),
+        "devices": _build_device_tree(proj, include_empty_io=include_empty),
+    }
+
+
+def handle_set_io_mapping(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    dev_name = u(params.get("device_name", "")).strip()
+    channel = u(params.get("channel", "")).strip()
+    variable = u(params.get("variable", "")).strip()
+    if not dev_name or not channel:
+        return {"ok": False, "error": u"必须提供 device_name 和 channel"}
+
+    dev = resolve_object(proj, dev_name, prefer_device=True)
+    found_im = None
+    if hasattr(dev, "connectors"):
+        for conn in list(dev.connectors):
+            if not hasattr(conn, "host_parameters"):
+                continue
+            for hp in list(conn.host_parameters):
+                if u(getattr(hp, "name", "")) == channel and getattr(hp, "io_mapping", None) is not None:
+                    found_im = hp.io_mapping
+                    break
+            if found_im is not None:
+                break
+    if found_im is None and hasattr(dev, "device_parameters"):
+        for dp in list(dev.device_parameters):
+            if u(getattr(dp, "name", "")) == channel and getattr(dp, "io_mapping", None) is not None:
+                found_im = dp.io_mapping
+                break
+    if found_im is None:
+        return {"ok": False, "error": u"未在设备 '" + dev_name + u"' 下找到通道：" + channel}
+
+    old_var = u(getattr(found_im, "variable", ""))
+    found_im.variable = variable
+    ide_log(u"[IO映射] %s.%s: %s -> %s" % (dev_name, channel, old_var, variable))
+    return {
+        "ok": True,
+        "device": u(dev.get_name()),
+        "channel": channel,
+        "old_variable": old_var,
+        "new_variable": u(getattr(found_im, "variable", "")),
+    }
+
+
+def handle_list_libraries(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    app = get_active_app(proj)
+    search_root = app if app is not None else proj
+    libman = None
+    for obj in iter_subtree(search_root):
+        if get_obj_guid(obj) == GUID_LIBMAN or getattr(obj, "is_libman", False):
+            libman = obj
+            break
+    if libman is None:
+        return {"ok": False, "error": u"未找到 Library Manager / 库管理器节点"}
+
+    libs = []
+    refs = []
+    if hasattr(libman, "references"):
+        try:
+            refs = list(libman.references)
+        except Exception:
+            refs = []
+    if not refs:
+        refs = safe_children(libman)
+
+    for ref in refs:
+        entry = {
+            "name": u(getattr(ref, "name", "")) or (u(ref.get_name()) if hasattr(ref, "get_name") else u(ref)),
+            "namespace": u(getattr(ref, "namespace", "")),
+            "is_placeholder": bool(getattr(ref, "is_placeholder", False)),
+            "is_managed": bool(getattr(ref, "is_managed", False)),
+            "default_resolution": u(getattr(ref, "default_resolution", "")),
+            "effective_resolution": u(getattr(ref, "effective_resolution", "")),
+            "title": u(getattr(ref, "title", "")),
+            "version": u(getattr(ref, "version", "")),
+            "company": u(getattr(ref, "company", "")),
+        }
+        libs.append(entry)
+    return {
+        "ok": True,
+        "library_manager": u(libman.get_name()),
+        "count": len(libs),
+        "libraries": libs,
+    }
+
+
+def handle_search_code(params):
+    """全工程代码搜索与变量交叉引用（定位精准行号、声明/实现区与上下文）。"""
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    query = u(params.get("query", "")).strip()
+    if not query:
+        return {"ok": False, "error": u"query 不能为空"}
+    use_regex = bool(params.get("regex", False))
+    case_sensitive = bool(params.get("case_sensitive", False))
+    max_results = int(params.get("max_results", 100))
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    pattern = re.compile(query if use_regex else re.escape(query), flags)
+
+    app = get_active_app(proj)
+    search_root = app if app is not None else proj
+    hits = []
+    scanned = 0
+
+    for obj in iter_subtree(search_root):
+        p = get_obj_path(obj, stop_at=app)
+        if p.startswith(u"Task Configuration/") or get_obj_guid(obj) == GUID_TASK:
+            continue
+        has_d = bool(getattr(obj, "has_textual_declaration", False))
+        has_i = bool(getattr(obj, "has_textual_implementation", False))
+        if not (has_d or has_i):
+            continue
+        scanned += 1
+        for sec_name, text in (
+            (u"declaration", u(obj.textual_declaration.text) if has_d else u""),
+            (u"implementation", u(obj.textual_implementation.text) if has_i else u""),
+        ):
+            if not text:
+                continue
+            for idx, line in enumerate(text.replace(u"\r\n", u"\n").split(u"\n"), 1):
+                if pattern.search(line):
+                    # 粗略判断是否赋值写入（变量在 := 或 => 左侧/右侧）
+                    stripped = line.strip()
+                    is_write = False
+                    if u":=" in stripped:
+                        lhs = stripped.split(u":=", 1)[0]
+                        if pattern.search(lhs):
+                            is_write = True
+                    elif u"=>" in stripped:
+                        rhs = stripped.split(u"=>", 1)[1]
+                        if pattern.search(rhs):
+                            is_write = True
+                    hits.append({
+                        "path": p,
+                        "type": get_obj_type_name(obj),
+                        "section": sec_name,
+                        "line": idx,
+                        "access": u"write" if is_write else u"read_or_decl",
+                        "text": stripped[:180],
+                    })
+                    if len(hits) >= max_results:
+                        return {
+                            "ok": True,
+                            "query": query,
+                            "scanned_objects": scanned,
+                            "truncated": True,
+                            "hit_count": len(hits),
+                            "hits": hits,
+                        }
+
+    return {
+        "ok": True,
+        "query": query,
+        "scanned_objects": scanned,
+        "truncated": False,
+        "hit_count": len(hits),
+        "hits": hits,
+    }
+
+
+def handle_export_all_texts(params):
+    """一次性批量读取整个 Application 的所有文本对象（供双向镜像同步高速拉取，减少 IPC 往返）。"""
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    app = get_active_app(proj)
+    search_root = app if app is not None else proj
+    items = []
+    for obj in iter_subtree(search_root):
+        p = get_obj_path(obj, stop_at=app)
+        if not p or p.startswith(u"Task Configuration/") or get_obj_guid(obj) == GUID_TASK:
+            continue
+        has_d = bool(getattr(obj, "has_textual_declaration", False))
+        has_i = bool(getattr(obj, "has_textual_implementation", False))
+        if not (has_d or has_i):
+            continue
+        items.append({
+            "name": u(obj.get_name()),
+            "path": p,
+            "type": get_obj_type_name(obj),
+            "has_declaration": has_d,
+            "has_implementation": has_i,
+            "declaration": u(obj.textual_declaration.text) if has_d else u"",
+            "implementation": u(obj.textual_implementation.text) if has_i else u"",
+        })
+    return {
+        "ok": True,
+        "project_path": u(proj.path),
+        "active_application": u(app.get_name()) if app is not None else u"",
+        "count": len(items),
+        "objects": items,
+    }
+
+
+def handle_build(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    app = get_active_app(proj)
+    if app is None:
+        return {"ok": False, "error": u"当前工程未找到活跃 Application"}
+
+    try:
+        for _cat in system.get_message_categories():
+            try:
+                system.clear_messages(_cat)
+            except Exception:
+                pass
+    except Exception:
+        try:
+            system.clear_messages()
+        except Exception:
+            pass
+
+    if params.get("clean", False):
+        try:
+            app.clean()
+        except Exception:
+            pass
+
+    app.build()
+
+    errors = []
+    warnings = []
+    infos = []
+    for cat in system.get_message_categories():
+        try:
+            desc = u(system.get_message_category_description(cat))
+        except Exception:
+            desc = u(cat)
+        mobjs = system.get_message_objects(cat)
+        if not mobjs:
+            continue
+        for mo in mobjs:
+            sev = u(getattr(mo, "severity", ""))
+            txt = u(getattr(mo, "text", ""))
+            pos = u(getattr(mo, "position", "")) if hasattr(mo, "position") else u""
+            entry = {"category": desc, "severity": sev, "text": txt}
+            if pos:
+                entry["position"] = pos
+            sev_l = sev.lower()
+            if "error" in sev_l or "fatal" in sev_l:
+                errors.append(entry)
+            elif "warning" in sev_l:
+                warnings.append(entry)
+            else:
+                infos.append(entry)
+
+    return {
+        "ok": True,
+        "build_succeeded": len(errors) == 0,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings[:60],
+        "summary_infos": infos[-12:],
+    }
+
+
+HANDLERS = {
+    "ping": handle_ping,
+    "open_project": handle_open_project,
+    "save_project": handle_save_project,
+    "close_project": handle_close_project,
+    "get_tree": handle_get_tree,
+    "read_object": handle_read_object,
+    "write_object": handle_write_object,
+    "replace_text": handle_replace_text,
+    "create_object": handle_create_object,
+    "delete_object": handle_delete_object,
+    "rename_object": handle_rename_object,
+    "import_xml": handle_import_xml,
+    "export_xml": handle_export_xml,
+    "list_tasks": handle_list_tasks,
+    "manage_task_calls": handle_manage_task_calls,
+    "get_devices_io": handle_get_devices_io,
+    "set_io_mapping": handle_set_io_mapping,
+    "list_libraries": handle_list_libraries,
+    "search_code": handle_search_code,
+    "export_all_texts": handle_export_all_texts,
+    "build": handle_build,
+}
+
+
+def write_heartbeat():
+    proj = get_primary_project()
+    app = get_active_app(proj)
+    atomic_write_json(
+        HEARTBEAT_FILE,
+        {
+            "pid": MY_PID,
+            "ide_name": u(IDE_PROC_NAME),
+            "ide_exe": u(IDE_EXE_PATH),
+            "python_version": u(sys.version),
+            "timestamp": time.time(),
+            "ui_present": bool(getattr(system, "ui_present", False)),
+            "project_path": u(proj.path) if proj is not None else u"",
+            "project_dirty": bool(getattr(proj, "dirty", False)) if proj is not None else False,
+            "active_application": u(app.get_name()) if app is not None else u"",
+        },
+    )
+
+
+def poll_once():
+    try:
+        files = sorted([fn for fn in os.listdir(CMD_DIR) if fn.endswith(".json")])
+    except Exception:
+        return False
+
+    for fn in files:
+        fpath = os.path.join(CMD_DIR, fn)
+        try:
+            with codecs.open(fpath, "r", "utf-8") as f:
+                req = json.loads(f.read())
+            try:
+                os.remove(fpath)
+            except Exception:
+                pass
+        except Exception:
+            continue
+
+        req_id = u(req.get("id", fn[:-5]))
+        action = u(req.get("action", ""))
+        params = req.get("params") or {}
+
+        if action == u"shutdown":
+            exit_ide = bool(params.get("exit_ide", False))
+            atomic_write_json(
+                os.path.join(RES_DIR, req_id + ".json"),
+                {"ok": True, "message": u"CODESYS MCP Watcher 已停止", "exit_ide": exit_ide},
+            )
+            if exit_ide:
+                try:
+                    p0 = get_primary_project()
+                    if p0 is not None:
+                        p0.close()
+                except Exception:
+                    pass
+                try:
+                    if os.path.exists(HEARTBEAT_FILE):
+                        os.remove(HEARTBEAT_FILE)
+                except Exception:
+                    pass
+                try:
+                    system.exit()
+                except Exception:
+                    pass
+            return True
+
+        handler = HANDLERS.get(action)
+        if handler is None:
+            res = {"ok": False, "error": u"不支持的操作：" + action}
+        else:
+            try:
+                res = handler(params)
+            except Exception as ex:
+                clr_msg = u""
+                if hasattr(ex, "clsException"):
+                    try:
+                        clr_msg = u(ex.clsException.Message)
+                    except Exception:
+                        pass
+                res = {
+                    "ok": False,
+                    "error": u(ex) + (u" | " + clr_msg if clr_msg else u""),
+                    "traceback": u(traceback.format_exc()),
+                }
+
+        # 先刷心跳再写回包，避免长耗时操作（open/build）后客户端误判超时
+        try:
+            write_heartbeat()
+        except Exception:
+            pass
+        atomic_write_json(os.path.join(RES_DIR, req_id + ".json"), res)
+    return False
+
+
+def start_watcher():
+    """
+    可见 UI 模式下使用 WinForms.Timer 无感常驻（0.01s 返回不锁定界面）；
+    无 UI (--noUI) 模式下自动回退为安全事件循环。
+    """
+    if getattr(system, "ui_present", True):
+        try:
+            import clr
+            clr.AddReference("System.Windows.Forms")
+            from System import AppDomain
+            from System.Windows.Forms import Timer
+
+            # 停掉可能存在的旧版 Watcher（含早期 LEADSYS_MCP_TIMER 与新版 CODESYS_MCP_TIMER）
+            for key in ("CODESYS_MCP_TIMER", "LEADSYS_MCP_TIMER"):
+                old_t = AppDomain.CurrentDomain.GetData(key)
+                if old_t is not None:
+                    try:
+                        old_t.Stop()
+                        old_t.Dispose()
+                    except Exception:
+                        pass
+                    AppDomain.CurrentDomain.SetData(key, None)
+
+            state = {"busy": False, "last_hb": 0.0}
+            timer = Timer()
+            timer.Interval = 150
+
+            def on_tick(sender, args):
+                if state["busy"]:
+                    return
+                state["busy"] = True
+                try:
+                    now = time.time()
+                    if now - state["last_hb"] >= 1.0:
+                        try:
+                            write_heartbeat()
+                        except Exception:
+                            pass
+                        state["last_hb"] = now
+
+                    should_stop = poll_once()
+                    if should_stop:
+                        timer.Stop()
+                        AppDomain.CurrentDomain.SetData("CODESYS_MCP_TIMER", None)
+                        try:
+                            if os.path.exists(HEARTBEAT_FILE):
+                                os.remove(HEARTBEAT_FILE)
+                        except Exception:
+                            pass
+                        ide_log(u"Watcher 已安全退出。")
+                except Exception as tick_ex:
+                    try:
+                        with codecs.open(os.path.join(IPC_ROOT, "watcher_error.log"), "a", "utf-8") as ef:
+                            ef.write(u"\n[%s] on_tick error: %s\n%s\n" % (u(time.time()), u(tick_ex), u(traceback.format_exc())))
+                    except Exception:
+                        pass
+                finally:
+                    state["busy"] = False
+
+            timer.Tick += on_tick
+            AppDomain.CurrentDomain.SetData("CODESYS_MCP_TIMER", timer)
+            AppDomain.CurrentDomain.SetData("CODESYS_MCP_CALLBACK", on_tick)
+            write_heartbeat()
+            timer.Start()
+            ide_log(u"通用无感常驻 Watcher 已挂载成功（%s | Py %s | 界面完全不锁定）。" % (u(IDE_PROC_NAME), u(sys.version.split()[0])))
+            return
+        except Exception:
+            pass
+
+    # 兜底：无 UI 模式或 WinForms 不可用时使用阻塞循环
+    write_heartbeat()
+    last_hb = time.time()
+    while not getattr(system, "aborting", False):
+        now = time.time()
+        if now - last_hb >= 1.0:
+            try:
+                write_heartbeat()
+            except Exception:
+                pass
+            last_hb = now
+        if poll_once():
+            break
+        try:
+            system.delay(100)
+        except Exception:
+            time.sleep(0.1)
+
+
+start_watcher()

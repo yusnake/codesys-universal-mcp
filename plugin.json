@@ -1,0 +1,15 @@
+{
+  "name": "codesys",
+  "displayName": "CODESYS Universal",
+  "description": "适用于所有 CODESYS V3.5 及 OEM IDE（原版、雷赛、台达、汇川、施耐德等）的纯离线工程 MCP、双向 .st 源码镜像与红绿 Diff 工作流插件。",
+  "version": "2.0.0",
+  "author": "yusnake",
+  "homepage": "https://github.com/yusnake/codesys-universal-mcp",
+  "repository": "https://github.com/yusnake/codesys-universal-mcp",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "拉取当前 CODESYS 工程到 src_mirror 并展示改动 Diff",
+    "扫描本机 CODESYS 硬件设备树、IO 映射和任务调度",
+    "按红绿 Diff 流程修改指定 ST 程序并推回编译验收"
+  ]
+}

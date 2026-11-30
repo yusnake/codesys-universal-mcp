@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="plcBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F4C81"/>
+      <stop offset="100%" stop-color="#0A2A4A"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <!-- 外框主体（留出约 11% 安全边距，深浅主题高对比度描边） -->
+  <rect x="14" y="14" width="100" height="100" rx="18" fill="url(#plcBg)" stroke="#38BDF8" stroke-width="3"/>
+  <!-- 顶部 PLC 运行指示灯 -->
+  <circle cx="32" cy="30" r="4.5" fill="#34D399"/>
+  <circle cx="46" cy="30" r="4.5" fill="#38BDF8"/>
+  <circle cx="60" cy="30" r="4.5" fill="#FBBF24"/>
+  <!-- 右上角状态条 -->
+  <rect x="74" y="27" width="26" height="6" rx="3" fill="#1E3A5F" stroke="#38BDF8" stroke-width="1.5"/>
+  <!-- 中央 ST 代码与差分符号 -->
+  <path d="M44 50 L28 65 L44 80" fill="none" stroke="#38BDF8" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M84 50 L100 65 L84 80" fill="none" stroke="#34D399" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M70 46 L58 84" fill="none" stroke="url(#accentGrad)" stroke-width="6" stroke-linecap="round"/>
+  <!-- 底部工业 IO 端子排 -->
+  <rect x="26" y="96" width="12" height="8" rx="2" fill="#38BDF8"/>
+  <rect x="44" y="96" width="12" height="8" rx="2" fill="#38BDF8"/>
+  <rect x="62" y="96" width="12" height="8" rx="2" fill="#34D399"/>
+  <rect x="80" y="96" width="12" height="8" rx="2" fill="#34D399"/>
+</svg>
