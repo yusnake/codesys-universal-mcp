@@ -11,7 +11,7 @@
 <p align="center">
   <img alt="Python 3" src="https://img.shields.io/badge/MCP%20Server-Python%203%20Stdlib%20Only-3776AB?logo=python&logoColor=white">
   <img alt="ScriptEngine" src="https://img.shields.io/badge/Watcher-IronPython%202.7%20%26%20Python%203-34D399">
-  <img alt="Tools" src="https://img.shields.io/badge/Offline%20Tools-25-0F4C81">
+  <img alt="Tools" src="https://img.shields.io/badge/Offline%20Tools-30-0F4C81">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-green">
 </p>
 
@@ -29,7 +29,7 @@
 - **双向 `.st` 镜像 + 原生红绿 Diff**：在本地 `src_mirror/*.st` 编辑出原生 Git 红绿对比，按 SHA-256 增量推回 CODESYS 工程并自动调用原生编译器验证；
 - **`WinForms.Timer` 无感常驻**：挂载脚本 0.01 秒返回，IDE 界面完全不锁定，并在底部消息窗口实时播报每次改动行数；
 - **全品牌跨中英文自动探测**：自动扫描本机全部 CODESYS / OEM 安装目录，所有系统对象按标准 **CODESYS TypeGuid** 识别，同时兼容 IronPython 2.7 与 Python 3；
-- **严格纯离线安全红线**：25 个工具全部聚焦离线工程读写、诊断与编译，**零在线登录 / 下载 / 变量强置 / 启停 PLC 接口**。
+- **严格纯离线安全红线**：30 个工具全部聚焦离线工程读写、库与硬件树配置、诊断与编译，**零在线登录 / 下载 / 变量强置 / 启停 PLC 接口**。
 
 ---
 
@@ -38,7 +38,7 @@
 | 类别 | 支持软件 | 兼容机制 |
 | :--- | :--- | :--- |
 | **原版 CODESYS** | CODESYS V3.5 SP11 ~ SP22+（32/64 位） | 自动识别安装路径与 Profile，自动处理 WinError 740 UAC 提权 |
-| **国产主流 OEM** | 雷赛 LeadSys Studio、台达 DIADesigner-AX / DIAStudio、汇川 InoProShop、禾川、固高、信捷等 | 支持 4 层嵌套目录自动探测，也支持 `CODESYS_EXE` / `CODESYS_PROFILE` 环境变量 |
+| **国产主流 OEM** | 雷赛 LeadSys Studio、台达 DIADesigner-AX / DIAStudio、汇川 InoProShop、禾川 HCPWorks3 / HCFA、固高、信捷等 | 支持 4 层嵌套目录自动探测，也支持 `CODESYS_EXE` / `CODESYS_PROFILE` 环境变量 |
 | **欧美主流 OEM** | 施耐德 Machine Expert / SoMachine、WAGO e!COCKPIT、博世 ctrlX PLC Engineering、ABB Automation Builder 等 | 系统节点统一按 CODESYS TypeGuid 识别，完全不依赖中英文界面语言 |
 
 ---
@@ -103,7 +103,7 @@ git clone https://github.com/yusnake/codesys-universal-mcp.git "%USERPROFILE%\.g
 
 ---
 
-## 25 个纯离线 MCP 工具一览
+## 30 个纯离线 MCP 工具一览
 
 <details open>
 <summary><b>1. IDE 发现与工程生命周期（6 个）</b></summary>
@@ -140,13 +140,18 @@ git clone https://github.com/yusnake/codesys-universal-mcp.git "%USERPROFILE%\.g
 </details>
 
 <details open>
-<summary><b>4. 任务调度、硬件 IO 与库管理（5 个）</b></summary>
+<summary><b>4. 任务调度、硬件树 / 伺服轴参数与库管理（10 个）</b></summary>
 
 - `codesys_list_tasks`：读取全部任务名称、类型、周期、优先级及 POU 调用列表
 - `codesys_manage_task_calls`：对指定任务执行 `add` / `remove` / `replace`（跨全版本兼容）
 - `codesys_get_devices_io`：读取完整硬件设备树（控制器、EtherCAT 主从站、SoftMotion 轴、IO 模块）与通道映射
 - `codesys_set_io_mapping`：直接绑定或清除指定硬件通道的工程变量映射
+- `codesys_manage_devices`：搜索本机设备库（`search_repo`），按 DeviceID 往控制器/EtherCAT 总线下添加从站或伺服轴（`add`）、更新设备版本（`update`）或移除从站（`remove`，内置顶层主控防误删保护）
+- `codesys_device_parameters`：按名称/关键词读取或批量修改设备与伺服轴参数（如电子齿轮比、限位、总线周期、虚实轴等），写入自动回读返回 `old -> new` 对照
 - `codesys_list_libraries`：跨中英文界面查询库管理器全部已引用库与占位符解析版本
+- `codesys_search_library_repo`：搜索本机全部已安装库仓库（版本、厂商、命名空间与磁盘路径）
+- `codesys_manage_library`：对工程库管理器执行 `add_library` / `add_placeholder` / `set_redirection` / `clear_redirection` / `remove`
+- `codesys_inspect_library`：零干扰后台打开指定库，提取元信息、依赖、完整符号目录树及明文库 FB/DUT 引脚声明（可选导出 `.md`/`.json`）
 
 </details>
 

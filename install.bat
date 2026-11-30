@@ -27,6 +27,6 @@ echo 提示：
 echo   1. 在 Antigravity【Customizations（自定义）】页面即可看到 CODESYS Universal 并一键启停。
 echo   2. 在已打开的 CODESYS / OEM IDE 中点击【工具 -^> 脚本 -^> 执行脚本】，选中：
 echo      %DST%\server\watcher.py
-echo      即可无损热挂载并连通 25 个纯离线 MCP 工具。
+echo      即可无损热挂载并连通 30 个纯离线 MCP 工具。
 echo.
 pause

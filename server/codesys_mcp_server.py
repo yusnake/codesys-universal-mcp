@@ -6,11 +6,15 @@
   原版 CODESYS V3.5 (SP11~SP22+) 及雷赛 LeadSys Studio、汇川 InoProShop、台达 DIAStudio、
   禾川、施耐德 Machine Expert、WAGO e!COCKPIT 等全部基于 CODESYS ScriptEngine 的 IDE。
 
-核心能力（共 25 个纯离线工程工具）：
+核心能力（共 30 个纯离线工程工具）：
   - IDE 发现与工程生命周期：list_ides / status / start_ide / open / save / close
   - 代码树、读写、局部精准替换（带 Diff）、新建、删除、重命名/移动、XML 导入导出
   - 社区最佳实践双向 .st 镜像同步与红绿 Git Diff 工作流：sync_pull / sync_push / diff
-  - 社区高阶离线诊断：Task 任务调度管理 / 硬件设备树与 IO 映射直读直写 / 库管理器查询 / 全工程变量交叉引用搜索
+  - 社区高阶离线诊断与配置：
+    · Task 任务调度管理
+    · 硬件设备树、设备库检索、从站/伺服轴增删改与设备/轴参数直读直写、IO 映射读写
+    · 库仓库检索、工程库增删与占位符版本重定向、后台零干扰库接口与符号文档提取
+    · 全工程变量交叉引用搜索
   - 原生编译（增量/清理重编）返回结构化 Error/Warning
 
 严格安全红线：
@@ -194,7 +198,7 @@ def _auto_mirror_after_mutation(tool_name: str, res: dict) -> None:
 
 
 # =========================================================================================
-# 25 个全通用离线 CODESYS MCP 工具定义
+# 30 个全通用离线 CODESYS MCP 工具定义
 # =========================================================================================
 TOOLS = [
     {
@@ -458,6 +462,103 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "name": "codesys_search_library_repo",
+        "description": "按关键词/厂商搜索本机 CODESYS 库仓库中全部已安装的库，返回库标题、版本号、厂商、命名空间、完整显示名与磁盘路径。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "可选，模糊匹配库名/标题/厂商/版本（如 'SM3'、'Standard'、'Util'、'CAA'）。"},
+                "company": {"type": "string", "description": "可选，按厂商过滤（如 'System'、'3S'、'Leadshine'）。"},
+                "max_results": {"type": "integer", "description": "最大返回条数，默认 50。"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codesys_manage_library",
+        "description": "直接管理当前工程的库管理器：添加库 (add_library)、添加占位符 (add_placeholder)、重定向占位符版本 (set_redirection)、清除重定向 (clear_redirection) 或移除库引用 (remove)。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string", "enum": ["add_library", "add_placeholder", "set_redirection", "clear_redirection", "remove"]},
+                "library_title": {"type": "string", "description": "库标题或完整 displayname（如 'Util' 或 'Util, 3.5.15.0 (System)'）。"},
+                "version": {"type": "string", "description": "可选，精确版本号（如 '3.5.15.0'，留空自动选用仓库最新版）。"},
+                "company": {"type": "string", "description": "可选，同名库多厂商时用于精准匹配。"},
+                "placeholder_name": {"type": "string", "description": "占位符名称（如 'Standard'、'SM3_Basic'，可省略 '#' 前缀）。"},
+            },
+            "required": ["operation"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codesys_inspect_library",
+        "description": "在不关闭主工程的前提下后台静默打开指定库，提取库元信息、依赖、完整符号目录树，并对明文 .library 提取全部 FB/Function/DUT 引脚声明（可选导出为 .md 或 .json 文件供查阅）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "library_title": {"type": "string", "description": "库标题、占位符名，或本地 .library/.compiled-library 文件绝对路径。"},
+                "version": {"type": "string", "description": "可选，指定库版本号（留空优先匹配当前工程实际解析版本，其次选仓库最新版）。"},
+                "company": {"type": "string", "description": "可选，按厂商过滤。"},
+                "symbol_filter": {"type": "string", "description": "可选，按符号名/路径模糊过滤（如 'TON'、'MC_Move'）。"},
+                "export_path": {"type": "string", "description": "可选，将提取的接口文档导出保存到指定 .md 或 .json 路径。"},
+                "max_symbols": {"type": "integer", "description": "最大返回符号数，默认 60。"},
+            },
+            "required": ["library_title"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codesys_manage_devices",
+        "description": "硬件树与设备库管理：搜索本机已安装硬件设备库 (search_repo)，按 DeviceID 往控制器/EtherCAT 总线下添加从站或伺服轴 (add)、更新设备版本 (update) 或移除从站 (remove，内置顶层主控防误删保护)。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string", "enum": ["search_repo", "add", "update", "remove"]},
+                "query": {"type": "string", "description": "search_repo 关键词（匹配设备名、厂商、订货号、DeviceID）。"},
+                "vendor": {"type": "string", "description": "search_repo 厂商过滤。"},
+                "max_results": {"type": "integer", "description": "search_repo 最大返回条数，默认 40。"},
+                "parent_device": {"type": "string", "description": "add 时的父总线或控制器名称/路径（如 'EtherCAT_Master_Leadshine_A'、'Device'）。"},
+                "name": {"type": "string", "description": "add 时新设备的实例名称。"},
+                "target_device": {"type": "string", "description": "update/remove 时的目标设备名称或路径。"},
+                "device_type": {"type": ["integer", "string"], "description": "设备类型编号（从 search_repo 或现有设备 device_id.type 获取）。"},
+                "device_id": {"type": "string", "description": "设备 ID 字符串（如 '4321_0000029200000001'）。"},
+                "device_version": {"type": "string", "description": "设备版本字符串（如 'Revision=16#00000001' 或 '3.5.15.20'）。"},
+                "index": {"type": "integer", "description": "可选，add 时插入到父节点下的位置索引。"},
+            },
+            "required": ["operation"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "codesys_device_parameters",
+        "description": "读取或批量修改硬件设备、EtherCAT 主从站或 SoftMotion 伺服轴参数（如 MasterCycleTime、bVirtual、dwRatioTechUnitsDenom 电子齿轮比、fSWMaxVelocity 最大速度等），写入时自动回读并返回 old -> new 对照。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device_name": {"type": "string", "description": "目标设备或伺服轴名称/路径。"},
+                "operation": {"type": "string", "enum": ["read", "write"], "description": "操作类型，默认 read。"},
+                "query": {"type": "string", "description": "read 时按参数名/ID/描述过滤（如 'Ratio'、'Velocity'、'Cycle'、'Virtual'）。"},
+                "max_results": {"type": "integer", "description": "read 最大返回参数条数，默认 80。"},
+                "updates": {
+                    "type": "array",
+                    "description": "write 时的批量修改清单，每项含 param_id 或 name 以及新 value。",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "param_id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "value": {"type": "string"},
+                        },
+                        "required": ["value"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["device_name"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "codesys_search_code",
         "description": "全工程代码全文搜索与变量交叉引用（返回每个命中对象路径、声明/实现区、精确行号、读写性质及代码行内容）。",
         "inputSchema": {
@@ -559,6 +660,11 @@ def dispatch_tool(name: str, args: dict) -> dict:
         "codesys_get_devices_io": ("get_devices_io", 25.0),
         "codesys_set_io_mapping": ("set_io_mapping", 15.0),
         "codesys_list_libraries": ("list_libraries", 20.0),
+        "codesys_search_library_repo": ("search_library_repo", 30.0),
+        "codesys_manage_library": ("manage_library", 25.0),
+        "codesys_inspect_library": ("inspect_library", 45.0),
+        "codesys_manage_devices": ("manage_devices", 30.0),
+        "codesys_device_parameters": ("device_parameters", 20.0),
         "codesys_search_code": ("search_code", 30.0),
         "codesys_build": ("build", 120.0),
     }
@@ -605,7 +711,7 @@ def handle_request(req: dict) -> None:
             "result": {
                 "protocolVersion": client_ver,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "codesys-universal-mcp", "version": "2.0.0"},
+                "serverInfo": {"name": "codesys-universal-mcp", "version": "2.1.0"},
             },
         })
         return
@@ -652,7 +758,7 @@ def handle_request(req: dict) -> None:
 
 def main() -> None:
     cmd_dir, _, _ = get_ipc_dirs()
-    log_err(f"Universal CODESYS MCP Server v2.0 started. Tools={len(TOOLS)}, IPC={cmd_dir.parent}")
+    log_err(f"Universal CODESYS MCP Server v2.1 started. Tools={len(TOOLS)}, IPC={cmd_dir.parent}")
     for line in sys.stdin:
         line = line.strip()
         if not line:

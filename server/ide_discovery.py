@@ -17,6 +17,7 @@ IDE_EXE_PATTERNS = [
     ("CODESYS", "codesys.exe"),
     ("LeadSys Studio (雷赛)", "leadsys studio.exe"),
     ("InoProShop (汇川)", "inoproshop.exe"),
+    ("HCPWorks3 (禾川)", "hcpworks"),
     ("HCFA (禾川)", "hcfa"),
     ("DIADesigner-AX (台达)", "diadesigner"),
     ("DIAStudio (台达)", "diastudio.exe"),
@@ -200,7 +201,7 @@ def discover_codesys_ides(extra_paths: list[str] | None = None) -> list[dict]:
             interesting = any(
                 kw in d1_l
                 for kw in (
-                    "codesys", "3s", "lead", "inovance", "inopro", "hcfa", "delta",
+                    "codesys", "3s", "lead", "inovance", "inopro", "hcfa", "hcpworks", "delta",
                     "schneider", "wago", "beckhoff", "bosch", "rexroth", "weidmuller",
                     "ifm", "eaton", "keba", "abb", "googol", "autoware", "xinje", "plc",
                 )

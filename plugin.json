@@ -1,8 +1,8 @@
 {
   "name": "codesys",
   "displayName": "CODESYS Universal",
-  "description": "适用于所有 CODESYS V3.5 及 OEM IDE（原版、雷赛、台达、汇川、施耐德等）的纯离线工程 MCP、双向 .st 源码镜像与红绿 Diff 工作流插件。",
-  "version": "2.0.0",
+  "description": "适用于所有 CODESYS V3.5 及 OEM IDE（原版、雷赛、台达、汇川、禾川、施耐德等）的纯离线工程 MCP（30 工具）、双向 .st 源码镜像与红绿 Diff、库管理及硬件树/伺服轴参数工作流插件。",
+  "version": "2.1.0",
   "author": "yusnake",
   "homepage": "https://github.com/yusnake/codesys-universal-mcp",
   "repository": "https://github.com/yusnake/codesys-universal-mcp",

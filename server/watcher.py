@@ -70,6 +70,8 @@ GUID_DEVICE = "225bfe47-7336-4dbc-9419-4105a7c831fa"
 GUID_LIBMAN = "adb5cb65-8e1d-4a00-b70a-375ea27582f3"
 GUID_IMPLICIT_CHECK = "c3fc9989-e24b-4002-a2c7-827a0a2595f4"
 GUID_SOFTMOTION_AXIS = "085766fd-043e-4545-8e8d-d651d56d5d3b"
+GUID_COMPILED_POU = "e6a830b2-1151-4cd6-a57f-050f707b24a7"
+GUID_COMPILED_VISU = "f18bec89-9fef-401d-9953-2f11739a6808"
 
 KNOWN_TYPE_GUIDS = {
     GUID_POU: "POU",
@@ -87,6 +89,8 @@ KNOWN_TYPE_GUIDS = {
     GUID_LIBMAN: "LibraryManager",
     GUID_IMPLICIT_CHECK: "ImplicitCheck",
     GUID_SOFTMOTION_AXIS: "SoftMotionAxis",
+    GUID_COMPILED_POU: "CompiledPOU",
+    GUID_COMPILED_VISU: "CompiledVisu",
 }
 
 
@@ -1264,6 +1268,803 @@ def handle_build(params):
     }
 
 
+# =========================================================================================
+# v2.1.0 增强工具：库仓库查询/工程库管理/库接口文档提取、硬件从站管理与设备/伺服轴参数读写
+# =========================================================================================
+def _find_libman(proj):
+    app = get_active_app(proj)
+    search_root = app if app is not None else proj
+    for obj in iter_subtree(search_root):
+        if get_obj_guid(obj) == GUID_LIBMAN or getattr(obj, "is_libman", False):
+            return obj
+    return None
+
+
+def _version_sort_key(ver_str):
+    nums = []
+    for part in re.split(r"[^0-9]+", u(ver_str)):
+        if part:
+            try:
+                nums.append(int(part))
+            except Exception:
+                nums.append(0)
+    return tuple(nums)
+
+
+def _iter_repo_libraries():
+    """遍历本机全部库仓库，返回 (repo_name, managed_lib) 列表。"""
+    out = []
+    for repo in list(librarymanager.repositories):
+        rname = u(getattr(repo, "name", "")) or u(getattr(repo, "root_folder", "")) or u(repo)
+        try:
+            libs = list(librarymanager.get_all_libraries(repo))
+        except Exception:
+            libs = []
+        for lib in libs:
+            out.append((rname, lib))
+    return out
+
+
+def _pick_repo_library(library_title, version="", company=""):
+    """根据标题/显示名、可选版本与厂商，从本机库仓库选出最匹配且版本最新的 ManagedLib。"""
+    q = u(library_title).strip()
+    v_want = u(version).strip()
+    c_want = u(company).strip().lower()
+    if not q:
+        return None
+
+    # 优先精确匹配完整 displayname
+    all_pairs = _iter_repo_libraries()
+    exact_disp = [lib for _, lib in all_pairs if u(getattr(lib, "displayname", "")).lower() == q.lower()]
+    if exact_disp:
+        return exact_disp[-1]
+
+    # 其次按 title / default_namespace 精确匹配，再降级子串匹配
+    ql = q.lower().lstrip(u"#")
+    cands = []
+    for _, lib in all_pairs:
+        t = u(getattr(lib, "title", "")).lower()
+        ns = u(getattr(lib, "default_namespace", "")).lower()
+        comp = u(getattr(lib, "company", "")).lower()
+        ver = u(getattr(lib, "version", ""))
+        if c_want and c_want not in comp:
+            continue
+        if v_want and ver != v_want:
+            continue
+        if t == ql or ns == ql:
+            cands.append((2, _version_sort_key(ver), lib))
+        elif ql in t or ql in u(getattr(lib, "displayname", "")).lower():
+            cands.append((1, _version_sort_key(ver), lib))
+    if not cands:
+        return None
+    cands.sort(key=lambda item: (item[0], item[1]))
+    return cands[-1][2]
+
+
+def handle_search_library_repo(params):
+    query = u(params.get("query", "")).strip().lower()
+    company = u(params.get("company", "")).strip().lower()
+    max_results = int(params.get("max_results", 50))
+
+    all_pairs = _iter_repo_libraries()
+    matches = []
+    for rname, lib in all_pairs:
+        title = u(getattr(lib, "title", ""))
+        ver = u(getattr(lib, "version", ""))
+        comp = u(getattr(lib, "company", ""))
+        disp = u(getattr(lib, "displayname", ""))
+        ns = u(getattr(lib, "default_namespace", ""))
+        if company and company not in comp.lower():
+            continue
+        if query:
+            hay = (title + u" " + comp + u" " + disp + u" " + ns + u" " + ver).lower()
+            if query not in hay:
+                continue
+        fp = u""
+        try:
+            fp = u(librarymanager.get_file_path(lib))
+        except Exception:
+            pass
+        matches.append({
+            "title": title,
+            "version": ver,
+            "company": comp,
+            "default_namespace": ns,
+            "displayname": disp,
+            "repository": rname,
+            "file_path": fp,
+        })
+        if len(matches) >= max_results:
+            break
+
+    return {
+        "ok": True,
+        "query": query,
+        "total_in_repositories": len(all_pairs),
+        "returned_count": len(matches),
+        "truncated": len(matches) >= max_results,
+        "libraries": matches,
+    }
+
+
+def handle_manage_library(params):
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    libman = _find_libman(proj)
+    if libman is None:
+        return {"ok": False, "error": u"未找到 Library Manager / 库管理器节点"}
+
+    op = u(params.get("operation", "")).strip().lower()
+    lib_title = u(params.get("library_title", "")).strip()
+    version = u(params.get("version", "")).strip()
+    company = u(params.get("company", "")).strip()
+    ph_name = u(params.get("placeholder_name", "")).strip().lstrip(u"#")
+
+    def _find_ref(name_query):
+        nq = u(name_query).strip().lower()
+        nq_plain = nq.lstrip(u"#")
+        refs = list(libman.references) if hasattr(libman, "references") else []
+        for r in refs:
+            rn = u(getattr(r, "name", "")).lower()
+            pn = u(getattr(r, "placeholder_name", "")).lower()
+            if rn == nq or rn.lstrip(u"#") == nq_plain or (pn and pn == nq_plain):
+                return r
+        for r in refs:
+            rn = u(getattr(r, "name", "")).lower()
+            eff = u(getattr(r, "effective_resolution", "")).lower()
+            if nq_plain and (rn.startswith(nq_plain + u",") or eff.startswith(nq_plain + u",")):
+                return r
+        return None
+
+    if op == u"add_library":
+        if not lib_title:
+            return {"ok": False, "error": u"add_library 需要提供 library_title"}
+        lib_obj = _pick_repo_library(lib_title, version=version, company=company)
+        if lib_obj is None:
+            return {"ok": False, "error": u"未在本地库仓库找到匹配的库：" + lib_title + (u" " + version if version else u"")}
+        libman.add_library(lib_obj)
+        disp = u(getattr(lib_obj, "displayname", lib_title))
+        ide_log(u"[库管理] 添加库: " + disp)
+        return {
+            "ok": True,
+            "operation": op,
+            "added": disp,
+            "total_references": len(list(libman.references)),
+        }
+
+    if op == u"add_placeholder":
+        if not ph_name:
+            return {"ok": False, "error": u"add_placeholder 需要提供 placeholder_name"}
+        target_q = lib_title or ph_name
+        lib_obj = _pick_repo_library(target_q, version=version, company=company)
+        if lib_obj is None:
+            return {"ok": False, "error": u"未在本地库仓库找到用于默认解析的库：" + target_q}
+        libman.add_placeholder(ph_name, lib_obj)
+        disp = u(getattr(lib_obj, "displayname", target_q))
+        ide_log(u"[库管理] 添加占位符 #%s -> %s" % (ph_name, disp))
+        return {
+            "ok": True,
+            "operation": op,
+            "placeholder": ph_name,
+            "default_library": disp,
+            "total_references": len(list(libman.references)),
+        }
+
+    if op in (u"set_redirection", u"clear_redirection"):
+        target_ph = ph_name or lib_title.lstrip(u"#")
+        if not target_ph:
+            return {"ok": False, "error": op + u" 需要提供 placeholder_name"}
+        ref = _find_ref(target_ph)
+        if ref is None:
+            return {"ok": False, "error": u"工程库管理器中未找到占位符：" + target_ph}
+        if not getattr(ref, "is_placeholder", False):
+            return {"ok": False, "error": u"目标引用不是占位符库：" + u(getattr(ref, "name", target_ph))}
+        old_redir = u(ref.get_redirection()) if hasattr(ref, "get_redirection") else u""
+        if op == u"clear_redirection":
+            ref.set_redirection(u"")
+            new_redir = u(ref.get_redirection()) if hasattr(ref, "get_redirection") else u""
+            ide_log(u"[库管理] 清除占位符 #%s 重定向" % target_ph)
+            return {
+                "ok": True,
+                "operation": op,
+                "placeholder": u(getattr(ref, "name", target_ph)),
+                "old_redirection": old_redir,
+                "new_redirection": new_redir,
+                "effective_resolution": u(getattr(ref, "effective_resolution", "")),
+            }
+        # set_redirection: 解析规范 displayname 字符串
+        if not lib_title:
+            return {"ok": False, "error": u"set_redirection 需要提供 library_title（及可选 version）"}
+        lib_obj = _pick_repo_library(lib_title, version=version, company=company)
+        fixed_str = u(getattr(lib_obj, "displayname", "")) if lib_obj is not None else lib_title
+        try:
+            ref.set_redirection(fixed_str)
+        except Exception:
+            if lib_obj is not None:
+                ref.set_redirection(lib_obj)
+            else:
+                raise
+        new_redir = u(ref.get_redirection()) if hasattr(ref, "get_redirection") else fixed_str
+        ide_log(u"[库管理] 重定向 #%s: %s -> %s" % (target_ph, old_redir or u"(默认)", new_redir))
+        return {
+            "ok": True,
+            "operation": op,
+            "placeholder": u(getattr(ref, "name", target_ph)),
+            "old_redirection": old_redir,
+            "new_redirection": new_redir,
+            "effective_resolution": u(getattr(ref, "effective_resolution", "")),
+        }
+
+    if op == u"remove":
+        target_q = ph_name or lib_title
+        if not target_q:
+            return {"ok": False, "error": u"remove 需要提供 library_title 或 placeholder_name"}
+        ref = _find_ref(target_q)
+        if ref is None:
+            return {"ok": False, "error": u"工程库管理器中未找到库引用：" + target_q}
+        ref_name = u(getattr(ref, "name", ""))
+        before_cnt = len(list(libman.references))
+        removed = False
+        last_err = None
+        for fn in (
+            lambda: libman.remove_library(ref_name),
+            lambda: libman.remove_library(ref_name.lstrip(u"#")),
+            lambda: libman.remove_library(ref),
+            lambda: libman.references.remove(ref),
+        ):
+            try:
+                fn()
+                if len(list(libman.references)) < before_cnt:
+                    removed = True
+                    break
+            except Exception as ex:
+                last_err = ex
+        if not removed:
+            return {"ok": False, "error": u"移除库失败：" + ref_name + (u" (" + u(last_err) + u")" if last_err else u"")}
+        ide_log(u"[库管理] 移除库: " + ref_name)
+        return {
+            "ok": True,
+            "operation": op,
+            "removed": ref_name,
+            "total_references": len(list(libman.references)),
+        }
+
+    return {"ok": False, "error": u"不支持的 operation：" + op}
+
+
+def handle_inspect_library(params):
+    """
+    零干扰后台打开指定库（primary=False），提取库元数据、依赖、完整符号树，
+    并对明文库或支持 export_doc 的库提取完整 FB/Function/DUT 引脚声明与接口文档。
+    """
+    lib_query = u(params.get("library_title", "")).strip()
+    version = u(params.get("version", "")).strip()
+    company = u(params.get("company", "")).strip()
+    sym_filter = u(params.get("symbol_filter", "")).strip().lower()
+    export_path = u(params.get("export_path", "")).strip()
+    max_symbols = int(params.get("max_symbols", 60))
+
+    if not lib_query:
+        return {"ok": False, "error": u"必须提供 library_title（库名、占位符名或 .library 绝对路径）"}
+
+    file_path = u""
+    lib_meta = {"title": lib_query, "version": version, "company": company, "default_namespace": u"", "dependencies": []}
+
+    if os.path.isfile(lib_query):
+        file_path = lib_query
+    else:
+        # 1. 若未指定 version，优先从当前工程已解析的有效版本中查找，确保与当前工程一致
+        proj = get_primary_project()
+        resolved_disp = u""
+        if proj is not None and not version:
+            libman = _find_libman(proj)
+            if libman is not None and hasattr(libman, "references"):
+                lq = lib_query.lower().lstrip(u"#")
+                for ref in list(libman.references):
+                    rn = u(getattr(ref, "name", "")).lower().lstrip(u"#")
+                    eff = u(getattr(ref, "effective_resolution", ""))
+                    if rn == lq or eff.lower().startswith(lq + u","):
+                        resolved_disp = eff or u(getattr(ref, "name", ""))
+                        break
+
+        lib_obj = _pick_repo_library(resolved_disp, version="", company=company) if resolved_disp else None
+        if lib_obj is None:
+            lib_obj = _pick_repo_library(lib_query, version=version, company=company)
+        if lib_obj is None:
+            return {"ok": False, "error": u"未在工程及本地库仓库中找到库：" + lib_query}
+
+        lib_meta["title"] = u(getattr(lib_obj, "title", lib_query))
+        lib_meta["version"] = u(getattr(lib_obj, "version", ""))
+        lib_meta["company"] = u(getattr(lib_obj, "company", ""))
+        lib_meta["default_namespace"] = u(getattr(lib_obj, "default_namespace", ""))
+        lib_meta["displayname"] = u(getattr(lib_obj, "displayname", ""))
+        try:
+            lib_meta["dependencies"] = [u(d) for d in list(getattr(lib_obj, "dependencies", []))]
+        except Exception:
+            pass
+        try:
+            file_path = u(librarymanager.get_file_path(lib_obj))
+        except Exception as ex:
+            return {"ok": False, "error": u"获取库磁盘路径失败：" + u(ex)}
+
+    if not file_path or not os.path.exists(file_path):
+        return {"ok": False, "error": u"库文件不存在：" + file_path}
+
+    symbols = []
+    matched_candidates = []
+    total_non_folder = 0
+    decl_available_count = 0
+    project_info = {}
+    doc_json_excerpt = u""
+
+    lp = None
+    try:
+        lp = projects.open(file_path, primary=False)
+        first_node = None
+
+        def _walk_lib(parent_node, prefix):
+            out_nodes = []
+            for ch in safe_children(parent_node):
+                nm = u(ch.get_name())
+                cur_p = (prefix + u"/" + nm) if prefix else nm
+                out_nodes.append((ch, nm, cur_p))
+                out_nodes.extend(_walk_lib(ch, cur_p))
+            return out_nodes
+
+        all_lib_nodes = _walk_lib(lp, u"")
+        if all_lib_nodes:
+            first_node = all_lib_nodes[0][0]
+
+        for n, nm, path_str in all_lib_nodes:
+            g = get_obj_guid(n)
+            if g == GUID_FOLDER:
+                continue
+            total_non_folder += 1
+            has_d = bool(getattr(n, "has_textual_declaration", False))
+            if has_d:
+                decl_available_count += 1
+            nm_l = nm.lower()
+            p_l = path_str.lower()
+            if sym_filter:
+                if nm_l == sym_filter:
+                    rank = 0
+                elif nm_l.startswith(sym_filter):
+                    rank = 1
+                elif sym_filter in nm_l:
+                    rank = 2
+                elif sym_filter in p_l:
+                    rank = 3
+                else:
+                    continue
+            else:
+                rank = 0
+            depth = path_str.count(u"/")
+            matched_candidates.append((rank, depth, nm_l, n, nm, path_str, has_d))
+
+        matched_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _, _, _, n, nm, path_str, has_d in matched_candidates[:max_symbols]:
+            entry = {
+                "name": nm,
+                "path": path_str,
+                "type": get_obj_type_name(n),
+                "has_declaration": has_d,
+            }
+            if has_d:
+                try:
+                    entry["declaration"] = u(n.textual_declaration.text)
+                except Exception:
+                    pass
+            symbols.append(entry)
+
+        # 尝试导出 ProjectInformation（跨明文与编译库通用）
+        tmp_xml = os.path.join(IPC_ROOT, "_tmp_lib_info.xml")
+        try:
+            if first_node is not None:
+                lp.export_xml([first_node], tmp_xml, recursive=False)
+                if os.path.exists(tmp_xml):
+                    with codecs.open(tmp_xml, "r", "utf-8") as xf:
+                        xtxt = xf.read()
+                    for m in re.finditer(r'<property\s+name="([^"]+)"[^>]*>([^<]*)</property>', xtxt):
+                        project_info[u(m.group(1))] = u(m.group(2))
+        except Exception:
+            pass
+        finally:
+            try:
+                if os.path.exists(tmp_xml):
+                    os.remove(tmp_xml)
+            except Exception:
+                pass
+
+        # 若支持 export_doc（如明文库或支持预编译上下文的版本），额外尝试提取
+        if hasattr(lp, "export_doc") and decl_available_count > 0:
+            try:
+                ds = u(lp.export_doc())
+                if ds:
+                    doc_json_excerpt = ds[:4000]
+            except Exception:
+                pass
+    finally:
+        if lp is not None:
+            try:
+                lp.close()
+            except Exception:
+                pass
+
+    is_compiled = file_path.lower().find(u".compiled-library") >= 0
+    mode = u"full_declarations" if decl_available_count > 0 else u"compiled_symbol_index"
+    note = (
+        u"已读取完整 ST 接口声明（含 VAR_INPUT / VAR_OUTPUT 引脚）。"
+        if decl_available_count > 0
+        else u"该文件为已编译库（.compiled-library），CODESYS ScriptEngine 仅暴露完整符号目录树、分类路径、依赖与库元信息，不暴露加密源码声明体。"
+    )
+
+    result = {
+        "ok": True,
+        "library": lib_meta,
+        "file_path": file_path,
+        "is_compiled_library": is_compiled,
+        "declaration_mode": mode,
+        "note": note,
+        "project_info": project_info,
+        "total_symbols": total_non_folder,
+        "declarations_count": decl_available_count,
+        "returned_count": len(symbols),
+        "truncated": len(symbols) >= max_symbols and total_non_folder > max_symbols,
+        "symbols": symbols,
+    }
+    if doc_json_excerpt:
+        result["doc_json_excerpt"] = doc_json_excerpt
+
+    if export_path:
+        parent_d = os.path.dirname(export_path)
+        if parent_d and not os.path.exists(parent_d):
+            os.makedirs(parent_d)
+        if export_path.lower().endswith(u".md"):
+            lines = [
+                u"# %s (%s)" % (lib_meta.get("title", ""), lib_meta.get("version", "")),
+                u"",
+                u"- Company: %s" % lib_meta.get("company", ""),
+                u"- Namespace: %s" % lib_meta.get("default_namespace", ""),
+                u"- Mode: %s" % mode,
+                u"- Total Symbols: %d" % total_non_folder,
+                u"",
+            ]
+            for s in symbols:
+                lines.append(u"## %s (`%s`)" % (s["name"], s["type"]))
+                lines.append(u"- Path: `%s`" % s["path"])
+                if s.get("declaration"):
+                    lines.append(u"```iecst\n" + s["declaration"] + u"\n```")
+                lines.append(u"")
+            with codecs.open(export_path, "w", "utf-8") as ef:
+                ef.write(u"\n".join(lines))
+        else:
+            atomic_write_json(export_path, result)
+        result["exported_file"] = export_path
+
+    return result
+
+
+def handle_manage_devices(params):
+    """硬件树管理：搜索本机设备库、按 DeviceID 往总线添加从站/伺服轴、更新设备版本或删除从站。"""
+    op = u(params.get("operation", "")).strip().lower()
+
+    if op == u"search_repo":
+        query = u(params.get("query", "")).strip().lower()
+        vendor = u(params.get("vendor", "")).strip().lower()
+        max_results = int(params.get("max_results", 40))
+        all_devs = list(device_repository.get_all_devices())
+        matches = []
+        for d in all_devs:
+            di = getattr(d, "device_info", None)
+            did = getattr(d, "device_id", None)
+            nm = u(getattr(di, "name", ""))
+            vnd = u(getattr(di, "vendor", ""))
+            desc = u(getattr(di, "description", ""))
+            order_no = u(getattr(di, "order_number", ""))
+            def_inst = u(getattr(di, "default_instance_name", ""))
+            d_type = u(getattr(did, "type", ""))
+            d_id = u(getattr(did, "id", ""))
+            d_ver = u(getattr(did, "version", ""))
+            if vendor and vendor not in vnd.lower():
+                continue
+            if query:
+                hay = (nm + u" " + vnd + u" " + desc + u" " + order_no + u" " + d_id + u" " + d_ver).lower()
+                if query not in hay:
+                    continue
+            matches.append({
+                "name": nm,
+                "vendor": vnd,
+                "description": desc[:140],
+                "order_number": order_no,
+                "default_instance_name": def_inst,
+                "device_type": d_type,
+                "device_id": d_id,
+                "device_version": d_ver,
+            })
+            if len(matches) >= max_results:
+                break
+        return {
+            "ok": True,
+            "operation": op,
+            "total_in_repository": len(all_devs),
+            "returned_count": len(matches),
+            "truncated": len(matches) >= max_results,
+            "devices": matches,
+        }
+
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+
+    if op == u"add":
+        parent_str = u(params.get("parent_device", "")).strip()
+        inst_name = u(params.get("name", "")).strip()
+        raw_type = params.get("device_type", None)
+        dev_id = u(params.get("device_id", "")).strip()
+        dev_ver = u(params.get("device_version", "")).strip()
+        idx = params.get("index", None)
+        if not parent_str or not inst_name or raw_type is None or not dev_id:
+            return {"ok": False, "error": u"add 操作必须提供 parent_device、name、device_type 和 device_id"}
+        try:
+            dev_type = int(raw_type)
+        except Exception:
+            dev_type = raw_type
+
+        parent_dev = resolve_object(proj, parent_str, prefer_device=True)
+        if idx is not None and hasattr(parent_dev, "insert"):
+            parent_dev.insert(inst_name, int(idx), dev_type, dev_id, dev_ver)
+        else:
+            parent_dev.add(inst_name, dev_type, dev_id, dev_ver)
+
+        # add/insert 返回 None，需从父设备子节点重新定位新节点
+        created = None
+        for ch in safe_children(parent_dev):
+            if u(ch.get_name()) == inst_name:
+                created = ch
+                break
+        if created is None:
+            found = list(parent_dev.find(inst_name, False))
+            if found:
+                created = found[0]
+        if created is None:
+            return {"ok": False, "error": u"已执行添加，但未能在父节点下定位新设备：" + inst_name}
+
+        new_path = get_obj_path(created)
+        ide_log(u"[硬件树] 新增设备: " + new_path)
+        res_did = {}
+        if hasattr(created, "get_device_identification"):
+            try:
+                cd = created.get_device_identification()
+                res_did = {"type": u(cd.type), "id": u(cd.id), "version": u(cd.version)}
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "operation": op,
+            "name": u(created.get_name()),
+            "path": new_path,
+            "type": get_obj_type_name(created),
+            "device_identification": res_did,
+        }
+
+    if op == u"update":
+        target_str = u(params.get("target_device", "")).strip()
+        raw_type = params.get("device_type", None)
+        dev_id = u(params.get("device_id", "")).strip()
+        dev_ver = u(params.get("device_version", "")).strip()
+        if not target_str or raw_type is None or not dev_id or not dev_ver:
+            return {"ok": False, "error": u"update 操作必须提供 target_device、device_type、device_id 和 device_version"}
+        try:
+            dev_type = int(raw_type)
+        except Exception:
+            dev_type = raw_type
+        dev = resolve_object(proj, target_str, prefer_device=True)
+        old_did = {}
+        if hasattr(dev, "get_device_identification"):
+            try:
+                od = dev.get_device_identification()
+                old_did = {"type": u(od.type), "id": u(od.id), "version": u(od.version)}
+            except Exception:
+                pass
+        p_str = get_obj_path(dev)
+        if (
+            old_did
+            and old_did.get("type") == u(dev_type)
+            and old_did.get("id") == dev_id
+            and old_did.get("version") == dev_ver
+        ):
+            return {
+                "ok": True,
+                "operation": op,
+                "skipped": True,
+                "message": u"目标设备当前已是指定版本，无需重复更新",
+                "path": p_str,
+                "old_device_identification": old_did,
+                "new_device_identification": old_did,
+            }
+        try:
+            dev.update(dev_type, dev_id, dev_ver)
+        except Exception as ex:
+            return {
+                "ok": False,
+                "operation": op,
+                "path": p_str,
+                "error": u"当前 OEM/设备不支持脚本原地 dev.update（建议改用 remove 后重新 add，或在 IDE 中右键更新设备）：" + u(ex),
+            }
+        new_did = {}
+        if hasattr(dev, "get_device_identification"):
+            try:
+                nd = dev.get_device_identification()
+                new_did = {"type": u(nd.type), "id": u(nd.id), "version": u(nd.version)}
+            except Exception:
+                pass
+        ide_log(u"[硬件树] 更新设备版本: " + p_str)
+        return {
+            "ok": True,
+            "operation": op,
+            "path": p_str,
+            "old_device_identification": old_did,
+            "new_device_identification": new_did,
+        }
+
+    if op == u"remove":
+        target_str = u(params.get("target_device", "")).strip()
+        if not target_str:
+            return {"ok": False, "error": u"remove 操作必须提供 target_device"}
+        dev = resolve_object(proj, target_str, prefer_device=True)
+        # 安全保护：禁止误删挂有 Application 的顶层主控制器 Device
+        has_app_child = any(get_obj_guid(n) == GUID_APP for n in iter_subtree(dev))
+        if has_app_child:
+            return {"ok": False, "error": u"安全拒绝：禁止删除包含 Application 逻辑树的顶层主控制器节点 '" + get_obj_path(dev) + u"'"}
+        p_str = get_obj_path(dev)
+        dev.remove()
+        ide_log(u"[硬件树] 删除设备: " + p_str)
+        return {"ok": True, "operation": op, "deleted_path": p_str}
+
+    return {"ok": False, "error": u"不支持的 operation：" + op + u"（仅支持 search_repo / add / update / remove）"}
+
+
+def _iter_all_device_params(dev):
+    """返回设备的所有参数项列表：(source, param_obj)。"""
+    items = []
+    if hasattr(dev, "device_parameters"):
+        try:
+            for dp in list(dev.device_parameters):
+                items.append(("device_parameter", dp))
+        except Exception:
+            pass
+    if hasattr(dev, "connectors"):
+        try:
+            for conn in list(dev.connectors):
+                if not hasattr(conn, "host_parameters"):
+                    continue
+                for hp in list(conn.host_parameters):
+                    items.append(("connector_host", hp))
+        except Exception:
+            pass
+    return items
+
+
+def handle_device_parameters(params):
+    """读取或批量修改指定硬件设备 / EtherCAT 从站 / SoftMotion 伺服轴的参数。"""
+    proj = get_primary_project()
+    if proj is None:
+        return {"ok": False, "error": u"当前没有打开的工程"}
+    dev_name = u(params.get("device_name", "")).strip()
+    if not dev_name:
+        return {"ok": False, "error": u"必须提供 device_name"}
+    op = u(params.get("operation", "read")).strip().lower()
+
+    dev = resolve_object(proj, dev_name, prefer_device=True)
+    dev_path = get_obj_path(dev)
+    all_params = _iter_all_device_params(dev)
+
+    if op == u"read":
+        query = u(params.get("query", "")).strip().lower()
+        max_results = int(params.get("max_results", 80))
+        out = []
+        for src, po in all_params:
+            pid = u(getattr(po, "id", ""))
+            pnm = u(getattr(po, "name", ""))
+            pval = u(getattr(po, "value", ""))
+            pdesc = u(getattr(po, "description", ""))
+            if query:
+                hay = (pid + u" " + pnm + u" " + pdesc).lower()
+                if query not in hay:
+                    continue
+            entry = {
+                "id": pid,
+                "name": pnm,
+                "value": pval,
+                "source": src,
+            }
+            if pdesc:
+                entry["description"] = pdesc[:120]
+            im = getattr(po, "io_mapping", None)
+            if im is not None:
+                v = u(getattr(im, "variable", ""))
+                if v:
+                    entry["io_variable"] = v
+            out.append(entry)
+            if len(out) >= max_results:
+                break
+        return {
+            "ok": True,
+            "operation": "read",
+            "device": u(dev.get_name()),
+            "path": dev_path,
+            "type": get_obj_type_name(dev),
+            "total_parameters": len(all_params),
+            "returned_count": len(out),
+            "truncated": len(out) >= max_results and len(all_params) > max_results,
+            "parameters": out,
+        }
+
+    if op == u"write":
+        updates = params.get("updates") or []
+        if not updates or not isinstance(updates, list):
+            return {"ok": False, "error": u"write 操作必须提供非空的 updates 列表（每项含 param_id 或 name，以及 value）"}
+        results = []
+        ok_count = 0
+        for item in updates:
+            want_id = u(item.get("param_id", "")).strip()
+            want_name = u(item.get("name", "")).strip()
+            new_val = u(item.get("value", ""))
+            target_po = None
+            if want_id:
+                for _, po in all_params:
+                    if u(getattr(po, "id", "")) == want_id:
+                        target_po = po
+                        break
+            if target_po is None and want_name:
+                for _, po in all_params:
+                    if u(getattr(po, "name", "")) == want_name:
+                        target_po = po
+                        break
+            if target_po is None:
+                results.append({
+                    "ok": False,
+                    "param_id": want_id,
+                    "name": want_name,
+                    "error": u"未找到匹配参数",
+                })
+                continue
+            old_val = u(getattr(target_po, "value", ""))
+            try:
+                target_po.value = new_val
+                readback = u(getattr(target_po, "value", ""))
+                ok_count += 1
+                results.append({
+                    "ok": True,
+                    "param_id": u(getattr(target_po, "id", "")),
+                    "name": u(getattr(target_po, "name", "")),
+                    "old_value": old_val,
+                    "requested_value": new_val,
+                    "new_value": readback,
+                })
+            except Exception as ex:
+                results.append({
+                    "ok": False,
+                    "param_id": u(getattr(target_po, "id", "")),
+                    "name": u(getattr(target_po, "name", "")),
+                    "old_value": old_val,
+                    "error": u(ex),
+                })
+        ide_log(u"[设备参数] %s 修改 %d/%d 项" % (dev_path, ok_count, len(updates)))
+        return {
+            "ok": ok_count == len(updates),
+            "operation": "write",
+            "device": u(dev.get_name()),
+            "path": dev_path,
+            "updated_count": ok_count,
+            "total_requested": len(updates),
+            "results": results,
+        }
+
+    return {"ok": False, "error": u"不支持的 operation：" + op + u"（仅支持 read / write）"}
+
+
 HANDLERS = {
     "ping": handle_ping,
     "open_project": handle_open_project,
@@ -1283,6 +2084,11 @@ HANDLERS = {
     "get_devices_io": handle_get_devices_io,
     "set_io_mapping": handle_set_io_mapping,
     "list_libraries": handle_list_libraries,
+    "search_library_repo": handle_search_library_repo,
+    "manage_library": handle_manage_library,
+    "inspect_library": handle_inspect_library,
+    "manage_devices": handle_manage_devices,
+    "device_parameters": handle_device_parameters,
     "search_code": handle_search_code,
     "export_all_texts": handle_export_all_texts,
     "build": handle_build,

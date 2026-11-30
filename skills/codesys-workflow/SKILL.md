@@ -6,7 +6,7 @@ description: >-
 
 # CODESYS 通用工程与红绿 Diff 工作流
 
-本技能配合同插件内的 `codesys-mcp`（25 个纯离线工具）工作，提供标准化的 CODESYS 离线工程开发与原生红绿 Diff 审查闭环。完整 25 工具参数清单与排坑速查见 [tools_reference.md](./references/tools_reference.md)。
+本技能配合同插件内的 `codesys-mcp`（30 个纯离线工具）工作，提供标准化的 CODESYS 离线工程开发、库与硬件管理及原生红绿 Diff 审查闭环。完整 30 工具参数清单与排坑速查见 [tools_reference.md](./references/tools_reference.md)。
 
 ---
 
@@ -39,7 +39,9 @@ description: >-
 ## 三、诊断与配置直管要点
 
 - **全工程交叉引用**：优先用 `codesys_search_code` 查某个变量在哪些 POU 被写入（`write`）或读取（`read_or_decl`），比逐个打开读取快得多。
-- **硬件树与 IO 映射**：用 `codesys_get_devices_io` 查设备与通道名，再用 `codesys_set_io_mapping` 精确绑定；写变量前务必核对完整路径（如 `Application.Module0_Input1`）。
+- **硬件树与 IO 映射**：用 `codesys_get_devices_io` 查设备与通道名，用 `codesys_set_io_mapping` 精确绑定；需批量新增/更新/删除从站或伺服轴时，先用 `codesys_manage_devices(operation="search_repo")` 查精确 `device_type/id/version` 再 `add`/`update`/`remove`（顶层主控制器内置防误删保护）。
+- **设备与伺服轴参数核对/批量修改**：用 `codesys_device_parameters` 按关键词（如 `Ratio`、`Velocity`、`Cycle`、`Virtual`）读取或批量写入参数，每次写入自动回读返回 `old -> new` 对照；改完硬件或轴参数后务必运行 `codesys_build` 验证一致性。
+- **库仓库管理与引脚查阅**：先用 `codesys_search_library_repo` 查本机已安装库版本，再用 `codesys_manage_library` 执行 `add_library` / `add_placeholder` / `set_redirection` / `clear_redirection` / `remove`；写代码前不确定库接口时，先调 `codesys_inspect_library` 后台零干扰查阅（明文 `.library` 返回完整 ST 声明引脚，编译库返回完整符号树与元数据）。
 - **任务调度管理**：用 `codesys_list_tasks` 查看各周期任务的 POU 调用顺序，用 `codesys_manage_task_calls` 执行 `add` / `remove` / `replace`。
 - **PLCopenXML 导入注意**：`codesys_export_xml` 默认保留文件夹结构，因此用 `codesys_import_xml` 导回时，如希望还原原目录层级，`target_parent` 应留空（导入到 Application 根）。
 - **老工程缺库弹窗**：`codesys_open_project` 会自动放行仅含单个【确定/OK】按钮的信息通知框并将原文写入返回值的 `dialogs` 字段，务必把其中的缺库提示转告用户；遇到【是/否】多选决策框时会保留给用户人工处理。
